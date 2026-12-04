@@ -58,6 +58,12 @@ export function openToday(tasks: JarvisTask[], today: string): JarvisTask[] {
   return tasks.filter((t) => canFocus(t, today));
 }
 
+/** Dokąd przełożyć: dziś, zaległe i bez terminu → jutro; zaplanowane później → o dzień dalej. */
+function postponeTo(t: JarvisTask, today: string): string {
+  const tomorrow = addDays(today, 1);
+  return t.date && t.date >= tomorrow ? addDays(t.date, 1) : tomorrow;
+}
+
 const byPrio = (a: JarvisTask, b: JarvisTask) => (a.prio ?? 3) - (b.prio ?? 3);
 
 function Prio({ prio, onClick }: { prio: number | null; onClick?: () => void }) {
@@ -154,6 +160,12 @@ function TasksTab({ onError }: { onError: OnError }) {
   const [data, setData] = useState<JarvisTasks | null>(null);
   const [secs, setSecs] = useState<Map<string, number>>(new Map());
   const [showDone, setShowDone] = useState(false);
+  // Zrobione domyślnie zwinięte (lista rośnie); wybór zapamiętany.
+  const [doneOpen, setDoneOpen] = useState(() => localStorage.getItem("jv.doneOpen") === "1");
+  const toggleDoneOpen = () => {
+    localStorage.setItem("jv.doneOpen", doneOpen ? "0" : "1");
+    setDoneOpen(!doneOpen);
+  };
   const [editing, setEditing] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -235,6 +247,7 @@ function TasksTab({ onError }: { onError: OnError }) {
         onPrio={() => update(t, { prio: ((t.prio ?? 3) % 3) + 1 })}
         onFocus={() => setFocus(t)}
         onEdit={() => setEditing(t.raw)}
+        onPostpone={() => update(t, { date: postponeTo(t, today) })}
       />
     );
 
@@ -277,14 +290,17 @@ function TasksTab({ onError }: { onError: OnError }) {
       {done.length > 0 && (
         <div className="mcp-section">
           <h2>
-            Zrobione {showDone ? "" : "(ostatnie 7 dni)"} <span className="jv-count">{shownDone.length}</span>
-            {done.length > recentDone.length && (
+            <button className="ghost jv-h2-toggle" onClick={toggleDoneOpen} title={doneOpen ? "Zwiń zrobione" : "Pokaż zrobione"}>
+              <ChevronRight size={14} style={{ transform: doneOpen ? "rotate(90deg)" : undefined }} />
+              Zrobione {showDone ? "" : "(ostatnie 7 dni)"} <span className="jv-count">{shownDone.length}</span>
+            </button>
+            {doneOpen && done.length > recentDone.length && (
               <button className="ghost jv-h2-btn" onClick={() => setShowDone(!showDone)}>
                 {showDone ? "tylko ostatnie" : `pokaż wszystkie (${done.length})`}
               </button>
             )}
           </h2>
-          <div className="jv-list done">{shownDone.map(row)}</div>
+          {doneOpen && <div className="jv-list done">{shownDone.map(row)}</div>}
         </div>
       )}
       <div className="mcp-section muted small jv-file" title={data.file}>
@@ -304,6 +320,7 @@ function TaskRow(props: {
   onPrio: () => void;
   onFocus: () => void;
   onEdit: () => void;
+  onPostpone: () => void;
 }) {
   const { task: t, today } = props;
   const late = !t.done && t.date && t.date < today;
@@ -330,6 +347,16 @@ function TaskRow(props: {
           </button>
         )}
         {props.isFocus && <span className="pill ok">fokus</span>}
+        {!t.done && (
+          <button
+            className="ghost jv-postpone"
+            disabled={props.busy}
+            onClick={props.onPostpone}
+            title={postponeTo(t, today) === addDays(today, 1) ? "Przełóż na jutro" : `Przełóż o dzień (na ${dayLabel(postponeTo(t, today), today)})`}
+          >
+            {postponeTo(t, today) === addDays(today, 1) ? "jutro" : "+1 d"}
+          </button>
+        )}
         <button className="ghost icon-only" disabled={props.busy} onClick={props.onEdit} title="Edytuj nazwę, priorytet, datę i #słowa">
           <PencilIcon size={15} />
         </button>
