@@ -1,4 +1,5 @@
-//! Serwer MCP dla Claude: dostęp tylko do odczytu do Skarbca Notes Workbench.
+//! Serwer MCP dla Claude: odczyt Skarbca Notes Workbench, Propozycje zmian
+//! oraz (na wyraźną prośbę użytkownika) bezpośrednie tworzenie i edycja Notatek.
 //!
 //! Protokół: JSON-RPC 2.0 przez stdin/stdout, jedna wiadomość w linii (transport stdio MCP).
 //! Na stdout piszemy wyłącznie odpowiedzi protokołu; diagnostyka idzie na stderr.
@@ -23,6 +24,8 @@ const SOURCE: &str = "Claude (MCP)";
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /// Limit tekstu jednej odpowiedzi, żeby wielka Notatka nie zajęła całego kontekstu Claude.
 const MAX_TEXT: usize = 60_000;
+/// Limit treści zapisywanej przez create_note / update_note / write_note.
+const MAX_WRITE: usize = 500_000;
 
 struct Server {
     fixed_vault: Option<PathBuf>,
@@ -509,6 +512,54 @@ do tego czasu {}.",
                     proposals::Added::NotFound(e) | proposals::Added::Invalid(e) => return Err(e),
                 })
             }
+            "create_note" => {
+                let folder = self.find_folder(&vault, &s("folder"))?;
+                let title = s("title");
+                if title.trim().is_empty() {
+                    return Err("Podaj tytuł (title).".into());
+                }
+                let body = s("body");
+                if body.chars().count() > MAX_WRITE {
+                    return Err(format!("Treść jest za długa (najwyżej {MAX_WRITE} znaków)."));
+                }
+                let path = vault::create_note(&vault, &folder, &title)?;
+                let raw = vault::read_note(&vault, &path)?.raw;
+                vault::save_body(&vault, &path, &body, &raw)?;
+                self.synced = None;
+                Ok(format!("Utworzono Notatkę „{}”\npath: {path}", title.trim()))
+            }
+            "update_note" | "write_note" => {
+                let path = self.find_note(&s("path"))?;
+                let n = vault::read_note(&vault, &path)?;
+                let body = if name == "update_note" {
+                    let old = s("old_text");
+                    if old.is_empty() {
+                        return Err("Podaj old_text (fragment do zastąpienia).".into());
+                    }
+                    let new = args.get("new_text").and_then(Value::as_str).ok_or("Podaj new_text (może być pusty, żeby usunąć fragment).")?;
+                    match n.body.matches(old.as_str()).count() {
+                        1 => n.body.replacen(old.as_str(), new, 1),
+                        0 => return Err("Nie znaleziono old_text w treści Notatki. Przeczytaj ją ponownie (read_note) i podaj dokładny fragment.".into()),
+                        c => return Err(format!("old_text występuje {c} razy; dodaj więcej otaczającego tekstu, żeby był jednoznaczny.")),
+                    }
+                } else {
+                    match (args.get("body").and_then(Value::as_str), args.get("append").and_then(Value::as_str)) {
+                        (Some(b), None) => b.to_string(),
+                        (None, Some(a)) => format!("{}\n\n{}\n", n.body.trim_end(), a.trim()),
+                        _ => return Err("Podaj dokładnie jedno: body (cała nowa treść) albo append (tekst dopisany na końcu).".into()),
+                    }
+                };
+                if body.chars().count() > MAX_WRITE {
+                    return Err(format!("Treść jest za długa (najwyżej {MAX_WRITE} znaków)."));
+                }
+                if body == n.body {
+                    return Ok(format!("Bez zmian: treść „{}” jest już taka.", n.title));
+                }
+                // save_body sprawdza, czy plik nie zmienił się od odczytu (np. w edytorze aplikacji).
+                vault::save_body(&vault, &path, &body, &n.raw)?;
+                self.synced = None;
+                Ok(format!("Zapisano Notatkę „{}”\npath: {path}", n.title))
+            }
             "list_proposals" => {
                 let status = args.get("status").and_then(Value::as_str).unwrap_or("pending");
                 let filter = match args.get("path").and_then(Value::as_str) {
@@ -758,6 +809,60 @@ use propose_edit on its folder note ('<path>/<folder name>.md'). 'reason': one s
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
         {
+            "name": "create_note",
+            "title": "Utwórz Notatkę",
+            "description": "Create a NEW note directly (written to disk immediately, no user review). \
+'folder' is an existing folder path from list_notes ('' = top level). The file name comes from 'title' (made unique if taken). \
+'body' is Markdown without frontmatter; you may use [[Note title]] links and #tags. Write in Polish unless the user asks otherwise. \
+Use only when the user asked you to create notes; otherwise prefer propose_note.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder": { "type": "string", "description": "Existing folder path, '' for top level" },
+                    "title": { "type": "string" },
+                    "body": { "type": "string", "description": "Markdown body (no frontmatter)" }
+                },
+                "required": ["folder", "title", "body"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "update_note",
+            "title": "Edytuj fragment Notatki",
+            "description": "Edit an existing note directly by replacing one exact fragment of its body: 'old_text' must occur \
+exactly once in the body (as returned by read_note, without frontmatter); it is replaced by 'new_text' ('' deletes it). \
+Frontmatter is kept. Written immediately, no user review. Always read_note first. Use only when the user asked you to edit; \
+otherwise prefer propose_edit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "old_text": { "type": "string", "description": "Exact fragment of the current body, unique" },
+                    "new_text": { "type": "string", "description": "Replacement text" }
+                },
+                "required": ["path", "old_text", "new_text"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "write_note",
+            "title": "Zapisz treść Notatki",
+            "description": "Overwrite an existing note's body directly: give EITHER 'body' (the complete new Markdown body; \
+frontmatter is kept as is) OR 'append' (text added at the end). Written immediately, no user review. Always read_note first \
+and keep everything you are not deliberately changing; for small changes prefer update_note. Use only when the user asked \
+you to edit; otherwise prefer propose_edit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "body": { "type": "string", "description": "Complete new body (Markdown, no frontmatter)" },
+                    "append": { "type": "string", "description": "Text to add at the end instead of 'body'" }
+                },
+                "required": ["path"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
             "name": "list_proposals",
             "title": "Propozycje",
             "description": "List proposals in the queue: 'pending' (default, waiting for the user), 'rejected' (do not propose again) or 'all'. \
@@ -797,9 +902,11 @@ fn handle(srv: &mut Server, msg: &Value) -> Option<Value> {
                 "protocolVersion": version,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "notes-workbench", "title": "Notes Workbench", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Access to the user's personal knowledge base. You never change notes directly: you can propose \
-relations, tags, new notes, text edits, new folders and folder renames (propose_relations, propose_tags, propose_note, \
-propose_edit, propose_folder, propose_folder_rename), which the user accepts or rejects in the Notes Workbench app. \
+                "instructions": "Access to the user's personal knowledge base. By default you propose changes: relations, \
+tags, new notes, text edits, new folders and folder renames (propose_relations, propose_tags, propose_note, propose_edit, \
+propose_folder, propose_folder_rename), which the user accepts or rejects in the Notes Workbench app. When the user explicitly \
+asks you to create or edit notes, you may write directly with create_note, update_note (replace one fragment) and write_note \
+(whole body or append); these take effect immediately. \
 Personal knowledge base (Markdown notes, mostly in Polish). \
 Start with search_notes, then read_note for full text. Notes link to each other with [[links]] and #tags; \
 use note_links to follow the knowledge graph. Cite note titles when you use their content. \

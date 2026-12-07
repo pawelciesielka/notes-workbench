@@ -9,7 +9,7 @@ albo `tags:` we frontmatterze), Graf wiedzy (cały Skarbiec albo wokół Notatki
 Etap 3: wyszukiwanie (Ctrl+Shift+F) po słowach (SQLite FTS5) i po znaczeniu (lokalny model multilingual-e5-small,
 pobierany raz do `%LOCALAPPDATA%\eu.ciesielka.notesworkbench\modele`; wektory w `…\wektory`, poza Skarbcem),
 „Podobne treścią” pod Notatką.
-Etap 4: serwer MCP tylko do odczytu (`crates/notes-mcp`) dla Claude: `search_notes`, `read_note`, `list_notes`,
+Etap 4: serwer MCP (`crates/notes-mcp`), początkowo tylko do odczytu, dla Claude: `search_notes`, `read_note`, `list_notes`,
 `note_links`, `list_tags`. Notatki z Tagiem `noai` (przycisk „Ukryj przed AI”; na Notatce folderu ukrywa cały Folder)
 są dla serwera niewidoczne.
 Etap 5: Claude przez MCP proponuje powiązania i Tagi (`propose_relations`, `propose_tags`, `list_proposals`);
@@ -20,6 +20,9 @@ Propozycji i zaakceptować je naraz. Zmiana Notatki, która od czasu Propozycji 
 zapisywana (konflikt), a pozostałe zaznaczone Propozycje przechodzą dalej.
 Foldery: Claude proponuje nowe Foldery (`propose_folder`, opcjonalnie z treścią Notatki folderu) i zmiany ich nazw
 (`propose_folder_rename`); Notatki można proponować od razu do Folderu, który dopiero czeka na akceptację.
+Zapis bezpośredni: na wyraźną prośbę użytkownika Claude tworzy Notatki (`create_note`) i zmienia ich treść
+(`update_note`: podmiana jednego fragmentu, `write_note`: cała treść albo dopisek) od razu, bez Propozycji.
+Frontmatter zostaje; zapis nie nadpisuje pliku zmienionego w międzyczasie; Notatki `noai` są nadal niedostępne.
 
 Jarvis: widok z ikoną celu dla lokalnego trackera aktywności i zadań (`C:\WORK\jarvis\jarvis.py`). Zadania z rejestru
 `zadania.md` (dodawanie, zrobione, priorytet `!1–!3`, data `@RRRR-MM-DD`, `#słowa`, fokus), podsumowanie dnia
@@ -102,7 +105,7 @@ tylko zaraz po imporcie, później jest już tylko w tych plikach.
   - `search.rs`: wyszukiwanie pełnotekstowe (FTS5 w pamięci, synchronizacja po dacie modyfikacji)
   - `semantic.rs`: wektory fragmentów Notatek, wyszukiwanie po znaczeniu, Notatki podobne
   - `proposals.rs`: kolejka Propozycji powiązań i Tagów (dodanie, akceptacja, odrzucenie)
-- `crates/notes-mcp/`: serwer MCP (stdio, JSON-RPC), tylko do odczytu
+- `crates/notes-mcp/`: serwer MCP (stdio, JSON-RPC): odczyt, Propozycje i zapis Notatek
 - `src-tauri/src/`: komendy aplikacji i protokół `vault://` (obrazy, PDF ze Skarbca); `jarvis.rs`: rejestr
   zadań, `config.json` i wywołania CLI Jarvisa
 - `src/`: UI (React): drzewo, widok i edytor Notatki (CodeMirror), Tagi, Graf wiedzy (force-graph), Raport, kreator Importu
