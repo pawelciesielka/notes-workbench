@@ -57,8 +57,12 @@ Etykieta przypisana Notatce, wspólna dla wielu Notatek i będąca osobnym węz�
 _Unikaj_: kategoria, słowo kluczowe, etykieta
 
 **Notatka ukryta przed AI**:
-Notatka z Tagiem `noai` albo leżąca w Folderze, którego Notatka folderu ma ten Tag; żadne narzędzie AI (serwer MCP) jej nie widzi ani nie zdradza jej istnienia.
-_Unikaj_: prywatna, tajna, zaszyfrowana
+Notatka z Tagiem `noai` albo leżąca w Folderze, którego Notatka folderu ma ten Tag; żadne narzędzie AI (serwer MCP) jej nie widzi ani nie zdradza jej istnienia. Gdy w Skarbcu ustawiono Hasło szyfrowania, jest na dysku zaszyfrowana razem z Załącznikami.
+_Unikaj_: prywatna, tajna
+
+**Hasło szyfrowania**:
+Hasło Skarbca, z którego wyprowadza się klucz szyfrujący Notatki ukryte przed AI; zapisane w Skarbcu tylko w postaci zaszyfrowanej, więc na innym komputerze wystarczy je podać.
+_Unikaj_: PIN, klucz, hasło do aplikacji
 
 **Powiązanie**:
 Zaakceptowane przez użytkownika połączenie dwóch Notatek zaproponowane przez AI, zapisane w metadanych Notatki, a nie w jej treści.

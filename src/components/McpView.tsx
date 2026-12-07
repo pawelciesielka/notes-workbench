@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, type McpClient, type McpStatus } from "../lib/api";
+import { CryptoSection } from "./CryptoSection";
 import { CheckIcon, LockIcon, PlugIcon, SearchIcon, SparkIcon, FileIcon } from "./Icons";
 
 type Props = { onError: (msg: string) => void; onOpenProposals: () => void };
@@ -56,8 +57,8 @@ export function McpView({ onError, onOpenProposals }: Props) {
       <div className="note-head">
         <h1 className="note-title">Połącz z AI</h1>
         <p className="muted mcp-lead">
-          Serwer MCP pozwala Claude albo Codex szukać i czytać Twoje Notatki oraz proponować powiązania i Tagi. Notatek nie
-          zmienia: Propozycje zatwierdzasz w aplikacji. Działa lokalnie, na tym komputerze.
+          Serwer MCP pozwala Claude albo Codex szukać i czytać Twoje Notatki oraz proponować zmiany, które zatwierdzasz w
+          aplikacji. Na Twoją wyraźną prośbę może też sam tworzyć i edytować Notatki. Działa lokalnie, na tym komputerze.
         </p>
         {st && (
           <div className="mcp-vault">
@@ -134,13 +135,16 @@ export function McpView({ onError, onOpenProposals }: Props) {
             </a>
           </li>
           <li>
-            <LockIcon size={15} /> Nie widzi Notatek oznaczonych „Ukryj przed AI” (#noai) ani Kosza
+            <LockIcon size={15} /> Nie widzi Notatek oznaczonych „Ukryj przed AI” (#noai) ani Kosza; po ustawieniu hasła
+            są one na dysku zaszyfrowane
           </li>
         </ul>
         <p className="muted small">
           Przykład: „Przejrzyj moje notatki z folderu Projects i zaproponuj powiązania oraz Tagi”.
         </p>
       </section>
+
+      <CryptoSection onError={onError} />
 
       <section className="mcp-section">
         <h2>Inne programy (Cursor, Windsurf…)</h2>

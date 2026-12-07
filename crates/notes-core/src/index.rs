@@ -308,7 +308,7 @@ impl Index {
         collect(vault, vault, &mut paths);
         let mut idx = Index::default();
         for p in paths {
-            if let Ok(raw) = fs::read_to_string(vault.join(&p)) {
+            if let Some((raw, _)) = crate::vault::read_raw(&vault.join(&p)) {
                 idx.insert(parse_note(p, &raw));
             }
         }
@@ -335,9 +335,9 @@ impl Index {
             self.remove(path);
             return;
         }
-        match fs::read_to_string(vault.join(path)) {
-            Ok(raw) => self.insert(parse_note(path.to_string(), &raw)),
-            Err(_) => self.remove(path),
+        match crate::vault::read_raw(&vault.join(path)) {
+            Some((raw, _)) => self.insert(parse_note(path.to_string(), &raw)),
+            None => self.remove(path),
         }
     }
 

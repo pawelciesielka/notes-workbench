@@ -149,6 +149,10 @@ export function NoteView({ path, summary, startEditing, onError, onOpen, onTag, 
   };
 
   const toggleEdit = useCallback(async () => {
+    if (!edit && note?.locked) {
+      onError("Notatka jest zaszyfrowana. Podaj hasło w widoku „Połącz z AI” → Szyfrowanie, żeby ją odczytać i edytować.");
+      return;
+    }
     if (edit) {
       await flush();
       loadLinks();
@@ -268,6 +272,10 @@ export function NoteView({ path, summary, startEditing, onError, onOpen, onTag, 
   const ownNoai = !!links?.tags.some((t) => t.toLowerCase() === "noai");
   const noaiInFm = /\bnoai\b/i.test(note.frontmatter);
   const toggleNoai = async () => {
+    if (note.locked) {
+      onError("Notatka jest zaszyfrowana. Podaj hasło w widoku „Połącz z AI” → Szyfrowanie, żeby zmienić jej ustawienia.");
+      return;
+    }
     if (noai && !ownNoai) {
       onError("Notatka jest ukryta przed AI, bo Tag #noai ma Notatka folderu nad nią. Zdejmij go tam.");
       return;
@@ -709,6 +717,14 @@ export function NoteView({ path, summary, startEditing, onError, onOpen, onTag, 
             style={{ "--split": ratio } as CSSProperties}
           >
             {layout === "right" || layout === "bottom" ? [previewPane, divider, editorPane] : [editorPane, divider, previewPane]}
+          </div>
+        ) : note.locked ? (
+          <div className="locked-note">
+            <LockIcon size={22} />
+            <p>
+              Ta Notatka jest zaszyfrowana (ukryta przed AI), a szyfrowanie nie jest odblokowane na tym komputerze. Podaj
+              hasło w widoku „Połącz z AI” → Szyfrowanie.
+            </p>
           </div>
         ) : (
           preview

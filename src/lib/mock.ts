@@ -103,7 +103,8 @@ const mcp = {
 
 const handlers: Record<string, (a: Record<string, unknown>) => unknown> = {
   mcp_status: () => mcp,
-  save_note: (a) => ({ path: a.path, title: "Usługa systemd – przykład", frontmatter: "", body: a.body, raw: a.body }),
+  crypto_status: () => ({ configured: false, unlocked: false, remembered: false, encrypted: 0, pending: 3 }),
+  save_note: (a) => ({ path: a.path, title: "Usługa systemd – przykład", frontmatter: "", body: a.body, raw: a.body, encrypted: false, locked: false }),
   add_attachment: (a) => {
     const name = String(a.name);
     return { name, link: `systemd.assets/${encodeURI(name)}`, image: /\.(png|jpe?g|gif|webp)$/i.test(name) };
@@ -161,6 +162,8 @@ const handlers: Record<string, (a: Record<string, unknown>) => unknown> = {
     frontmatter: 'title: "x"\n',
     body,
     raw: body,
+    encrypted: false,
+    locked: false,
   }),
   note_links: () => {
     const find = (s: string) => body.indexOf(s);

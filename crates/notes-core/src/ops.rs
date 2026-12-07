@@ -82,14 +82,17 @@ pub fn fix_links(vault: &Path, idx: &Index, moved: &HashMap<String, String>) -> 
         }
         let at = moved.get(&note).cloned().unwrap_or(note);
         let Ok(abs) = resolve(vault, &at) else { continue };
-        let Ok(mut raw) = fs::read_to_string(&abs) else { continue };
-        let before = raw.clone();
-        for (a, b) in &repl {
-            for end in ["]]", "|", "#"] {
-                raw = raw.replace(&format!("[[{a}{end}"), &format!("[[{b}{end}"));
+        // Przez vault::rewrite, żeby zaszyfrowana Notatka została zaszyfrowana (bez klucza jej nie ruszamy).
+        let done = crate::vault::rewrite(&abs, |raw| {
+            let mut raw = raw.to_string();
+            for (a, b) in &repl {
+                for end in ["]]", "|", "#"] {
+                    raw = raw.replace(&format!("[[{a}{end}"), &format!("[[{b}{end}"));
+                }
             }
-        }
-        if raw != before && fs::write(&abs, raw).is_ok() {
+            raw
+        });
+        if done == Ok(true) {
             fixed += 1;
         }
     }

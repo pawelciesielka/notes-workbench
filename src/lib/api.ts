@@ -33,7 +33,13 @@ export type NoteData = {
   frontmatter: string;
   body: string;
   raw: string;
+  /** Plik Notatki jest zaszyfrowany na dysku (Notatka ukryta przed AI). */
+  encrypted: boolean;
+  /** Zaszyfrowana, a szyfrowanie nie jest odblokowane: treści nie da się pokazać. */
+  locked: boolean;
 };
+
+export type CryptoStatus = { configured: boolean; unlocked: boolean; remembered: boolean; encrypted: number; pending: number };
 
 export type Issue = {
   level: "błąd" | "ostrzeżenie" | "zmiana";
@@ -272,6 +278,12 @@ export const api = {
   trashFolder: (path: string) => invoke<string>("trash_folder", { path }),
   restoreFolder: (path: string) => invoke<string>("restore_folder", { path }),
   setFolderNoai: (path: string, on: boolean) => invoke<string>("set_folder_noai", { path, on }),
+  cryptoStatus: () => invoke<CryptoStatus>("crypto_status"),
+  cryptoSetup: (password: string, remember: boolean) => invoke<CryptoStatus>("crypto_setup", { password, remember }),
+  cryptoUnlock: (password: string, remember: boolean) => invoke<CryptoStatus>("crypto_unlock", { password, remember }),
+  cryptoChange: (old: string, next: string) => invoke<CryptoStatus>("crypto_change", { old, new: next }),
+  cryptoForget: () => invoke<CryptoStatus>("crypto_forget"),
+  cryptoDisable: (password: string) => invoke<CryptoStatus>("crypto_disable", { password }),
   openVaultFile: (path: string) => invoke<void>("open_vault_file", { path }),
   openLink: (url: string) => invoke<void>("open_link", { url }),
   /** Narzędzia: plik hosts w Notatniku jako administrator. */

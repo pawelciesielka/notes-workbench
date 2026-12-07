@@ -23,6 +23,12 @@ Foldery: Claude proponuje nowe Foldery (`propose_folder`, opcjonalnie z treści�
 Zapis bezpośredni: na wyraźną prośbę użytkownika Claude tworzy Notatki (`create_note`) i zmienia ich treść
 (`update_note`: podmiana jednego fragmentu, `write_note`: cała treść albo dopisek) od razu, bez Propozycji.
 Frontmatter zostaje; zapis nie nadpisuje pliku zmienionego w międzyczasie; Notatki `noai` są nadal niedostępne.
+Szyfrowanie: po ustawieniu hasła (widok „Połącz z AI” → Szyfrowanie) Notatki ukryte przed AI i ich Załączniki są na dysku
+zaszyfrowane (XChaCha20-Poly1305; klucz danych zaszyfrowany kluczem z hasła przez Argon2id w `.notes-workbench/szyfrowanie.json`).
+Jawny zostaje tylko tytuł, Kolejność i własny Tag `noai`. Aplikacja szyfruje i odszyfrowuje przy każdej zmianie oznaczenia,
+przeniesieniu i powrocie do okna; w interfejsie treść wygląda normalnie. Treści zaszyfrowanych Notatek nie ma w wyszukiwaniu
+(tylko tytuł) ani w wektorach. Klucz jest zapamiętywany w Menedżerze poświadczeń Windows (opcjonalnie); na innym komputerze
+wystarczy podać hasło. Serwer MCP nigdy nie dostaje klucza.
 
 Jarvis: widok z ikoną celu dla lokalnego trackera aktywności i zadań (`C:\WORK\jarvis\jarvis.py`). Zadania z rejestru
 `zadania.md` (dodawanie, zrobione, priorytet `!1–!3`, data `@RRRR-MM-DD`, `#słowa`, fokus), podsumowanie dnia

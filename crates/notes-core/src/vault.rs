@@ -1,5 +1,6 @@
 //! Odczyt Skarbca: drzewo Folderów i Notatek, treść Notatki, Kosz.
 
+use crate::crypto;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
@@ -34,7 +35,65 @@ pub struct NoteData {
     pub title: String,
     pub frontmatter: String,
     pub body: String,
+    /// Pełna treść pliku; dla zaszyfrowanej Notatki: odszyfrowana (gdy jest klucz).
     pub raw: String,
+    /// Plik Notatki jest zaszyfrowany na dysku (Notatka ukryta przed AI).
+    pub encrypted: bool,
+    /// Zaszyfrowana, a klucz nie jest dostępny: treści nie da się pokazać ani zmienić.
+    pub locked: bool,
+}
+
+/// Treść pliku Notatki do pracy w aplikacji.
+pub struct Loaded {
+    pub raw: String,
+    pub encrypted: bool,
+    pub locked: bool,
+}
+
+/// Wczytuje plik Notatki; zaszyfrowany odszyfrowuje, jeśli jest klucz (inaczej zwraca jawny nagłówek i szyfrogram).
+pub fn load(p: &Path) -> Result<Loaded, String> {
+    let raw = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    if !crypto::is_encrypted_note(&raw) {
+        return Ok(Loaded { raw, encrypted: false, locked: false });
+    }
+    match crypto::key() {
+        Some(k) => Ok(Loaded { raw: crypto::decrypt_note(&k, &raw)?, encrypted: true, locked: false }),
+        None => Ok(Loaded { raw, encrypted: true, locked: true }),
+    }
+}
+
+/// Jak `load`, ale do zmiany: zaszyfrowanej Notatki bez klucza nie zmieniamy.
+fn load_for_write(p: &Path) -> Result<Loaded, String> {
+    let l = load(p)?;
+    if l.locked {
+        return Err(crypto::LOCKED.into());
+    }
+    Ok(l)
+}
+
+/// Zapisuje treść Notatki; zaszyfrowana zostaje zaszyfrowana.
+fn store(p: &Path, plain: &str, encrypted: bool) -> Result<(), String> {
+    if encrypted {
+        let k = crypto::key().ok_or(crypto::LOCKED)?;
+        return write_atomic(p, &crypto::encrypt_note(&k, plain));
+    }
+    write_atomic(p, plain)
+}
+
+/// Treść Notatki do indeksów: odszyfrowana, gdy się da; `None`, gdy pliku nie ma.
+pub fn read_raw(p: &Path) -> Option<(String, bool)> {
+    load(p).ok().map(|l| (l.raw, l.encrypted))
+}
+
+/// Zmienia treść pliku Notatki funkcją `f` (z szyfrowaniem). Zwraca, czy coś zapisano.
+pub fn rewrite(p: &Path, f: impl FnOnce(&str) -> String) -> Result<bool, String> {
+    let l = load_for_write(p)?;
+    let new = f(&l.raw);
+    if new == l.raw {
+        return Ok(false);
+    }
+    store(p, &new, l.encrypted)?;
+    Ok(true)
 }
 
 /// Rozdziela frontmatter (bez ograniczników `---`) i treść.
@@ -71,7 +130,8 @@ pub fn fm_value(fm: &str, key: &str) -> Option<String> {
     None
 }
 
-fn read_head(path: &Path) -> String {
+/// Początek pliku (frontmatter); zaszyfrowana Notatka ma tu jawny nagłówek.
+pub fn head(path: &Path) -> String {
     // Frontmatter jest na początku pliku; 4 KB wystarcza.
     use std::io::Read;
     let mut buf = vec![0u8; 4096];
@@ -121,7 +181,7 @@ fn read_dir_tree(vault: &Path, dir: &Path, orders: &HashMap<String, i64>, deep: 
         } else if name.to_lowercase().ends_with(".md") {
             let stem = name[..name.len() - 3].to_string();
             let (fm, _) = {
-                let head = read_head(&p);
+                let head = head(&p);
                 let (fm, b) = split_frontmatter(&head);
                 (fm.to_string(), b.len())
             };
@@ -164,14 +224,14 @@ pub fn folder_level(vault: &Path, folder: &str) -> Result<Vec<TreeNode>, String>
 /// więc indeksy i wektory nie muszą jej przeliczać, a sortowanie po dacie się nie zmienia.
 pub fn set_note_order(vault: &Path, rel_path: &str, order: i64) -> Result<(), String> {
     let p = note_file(vault, rel_path)?;
-    let raw = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let (fm, body) = split_frontmatter(&raw);
+    let l = load_for_write(&p)?;
+    let (fm, body) = split_frontmatter(&l.raw);
     let v = order.to_string();
     if fm_value(fm, "order").as_deref() == Some(v.as_str()) {
         return Ok(());
     }
     let modified = fs::metadata(&p).and_then(|m| m.modified());
-    write_atomic(&p, &compose(&set_fm(fm, "order", Some(&v)), body))?;
+    store(&p, &compose(&set_fm(fm, "order", Some(&v)), body), l.encrypted)?;
     if let Ok(t) = modified {
         let _ = fs::File::options().write(true).open(&p).and_then(|f| f.set_modified(t));
     }
@@ -207,15 +267,17 @@ pub fn resolve(vault: &Path, rel_path: &str) -> Result<PathBuf, String> {
 
 pub fn read_note(vault: &Path, rel_path: &str) -> Result<NoteData, String> {
     let p = resolve(vault, rel_path)?;
-    let raw = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let Loaded { raw, encrypted, locked } = load(&p)?;
     let (fm, body) = split_frontmatter(&raw);
     let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     Ok(NoteData {
         path: rel_path.to_string(),
         title: fm_value(fm, "title").filter(|t| !t.is_empty()).unwrap_or(stem),
-        frontmatter: fm.to_string(),
-        body: body.to_string(),
+        frontmatter: if locked { String::new() } else { fm.to_string() },
+        body: if locked { String::new() } else { body.to_string() },
         raw: raw.clone(),
+        encrypted,
+        locked,
     })
 }
 
@@ -267,35 +329,35 @@ fn note_file(vault: &Path, rel_path: &str) -> Result<PathBuf, String> {
 /// edytor wczytał; jeśli plik zmienił się w międzyczasie z zewnątrz, nie nadpisujemy go.
 pub fn save_body(vault: &Path, rel_path: &str, body: &str, expected: &str) -> Result<NoteData, String> {
     let p = note_file(vault, rel_path)?;
-    let raw = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-    if raw != expected {
+    let l = load_for_write(&p)?;
+    if l.raw != expected {
         return Err("Notatka zmieniła się na dysku poza edytorem. Wczytaj ją ponownie, zanim zapiszesz.".into());
     }
-    let (fm, _) = split_frontmatter(&raw);
-    write_atomic(&p, &compose(fm, body))?;
+    let (fm, _) = split_frontmatter(&l.raw);
+    store(&p, &compose(fm, body), l.encrypted)?;
     read_note(vault, rel_path)
 }
 
 pub fn set_title(vault: &Path, rel_path: &str, title: &str) -> Result<NoteData, String> {
     let p = note_file(vault, rel_path)?;
-    let raw = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let (fm, body) = split_frontmatter(&raw);
+    let l = load_for_write(&p)?;
+    let (fm, body) = split_frontmatter(&l.raw);
     let t = title.trim();
     let v = (!t.is_empty()).then(|| serde_json::to_string(t).unwrap());
-    write_atomic(&p, &compose(&set_fm(fm, "title", v.as_deref()), body))?;
+    store(&p, &compose(&set_fm(fm, "title", v.as_deref()), body), l.encrypted)?;
     read_note(vault, rel_path)
 }
 
 /// Dopisuje wartość do listy we frontmatterze (np. `powiazane: ["[[X]]"]`), jeśli jej tam nie ma.
 pub fn add_fm_list_item(vault: &Path, rel_path: &str, key: &str, item: &str) -> Result<NoteData, String> {
     let p = note_file(vault, rel_path)?;
-    let raw = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let (fm, body) = split_frontmatter(&raw);
+    let l = load_for_write(&p)?;
+    let (fm, body) = split_frontmatter(&l.raw);
     let mut items = crate::index::fm_list(fm, key);
     if !items.iter().any(|x| x.eq_ignore_ascii_case(item)) {
         items.push(item.to_string());
         let fm = set_fm(fm, key, Some(&serde_json::to_string(&items).unwrap()));
-        write_atomic(&p, &compose(&fm, body))?;
+        store(&p, &compose(&fm, body), l.encrypted)?;
     }
     read_note(vault, rel_path)
 }
@@ -303,8 +365,8 @@ pub fn add_fm_list_item(vault: &Path, rel_path: &str, key: &str, item: &str) -> 
 /// Dodaje albo usuwa Tag we frontmatterze (`tags: [...]`), nie ruszając treści.
 pub fn set_fm_tag(vault: &Path, rel_path: &str, tag: &str, on: bool) -> Result<NoteData, String> {
     let p = note_file(vault, rel_path)?;
-    let raw = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let (fm, body) = split_frontmatter(&raw);
+    let l = load_for_write(&p)?;
+    let (fm, body) = split_frontmatter(&l.raw);
     let mut tags: Vec<String> = crate::index::fm_list(fm, "tags").into_iter().map(|t| t.trim_start_matches('#').to_string()).collect();
     let key = tag.to_lowercase();
     tags.retain(|t| t.to_lowercase() != key);
@@ -314,7 +376,7 @@ pub fn set_fm_tag(vault: &Path, rel_path: &str, tag: &str, on: bool) -> Result<N
     let v = (!tags.is_empty()).then(|| serde_json::to_string(&tags).unwrap());
     let fm = set_fm(fm, "tags", v.as_deref());
     // Notatka bez frontmattera dostaje go tylko wtedy, gdy jest co zapisać.
-    write_atomic(&p, &compose(&fm, body))?;
+    store(&p, &compose(&fm, body), l.encrypted)?;
     read_note(vault, rel_path)
 }
 
@@ -489,6 +551,8 @@ pub fn add_attachment(vault: &Path, note_rel: &str, name: &str, data: &[u8]) -> 
         n += 1;
     };
     let dest = dir.join(&final_name);
+    // Załącznik zaszyfrowanej Notatki od razu trafia na dysk zaszyfrowany.
+    let data = if crypto::is_encrypted_note(&head(&note)) { crypto::encrypt_bytes(&crypto::key().ok_or(crypto::LOCKED)?, data) } else { data.to_vec() };
     fs::write(&dest, data).map_err(|e| format!("{}: {e}", dest.display()))?;
     Ok(Attachment {
         link: amno_import::names::enc_url_path(&format!("{assets_name}/{final_name}")),

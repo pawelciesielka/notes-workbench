@@ -135,8 +135,10 @@ impl Store {
                 fs::create_dir_all(d).map_err(|e| e.to_string())?;
             }
             let conn = Connection::open(db).map_err(|e| e.to_string())?;
+            // Usunięte fragmenty (np. Notatek ukrytych przed AI) są nadpisywane zerami, nie zostają w pliku.
             conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+                "PRAGMA secure_delete = ON;
+                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
                  CREATE TABLE IF NOT EXISTS notes (path TEXT PRIMARY KEY, mtime INTEGER);
                  CREATE TABLE IF NOT EXISTS chunks (path TEXT, idx INTEGER, text TEXT, vec BLOB);
                  CREATE INDEX IF NOT EXISTS chunks_path ON chunks(path);",
@@ -176,11 +178,14 @@ impl Store {
         Ok(Store { vault: vault.to_path_buf(), conn, mtimes, chunks })
     }
 
-    fn remove(&mut self, path: &str) {
+    /// Zwraca, czy Notatka miała zapisane wektory.
+    fn remove(&mut self, path: &str) -> bool {
+        let had = self.mtimes.contains_key(path) || self.chunks.iter().any(|c| c.path == path);
         let _ = self.conn.execute("DELETE FROM chunks WHERE path=?1", params![path]);
         let _ = self.conn.execute("DELETE FROM notes WHERE path=?1", params![path]);
         self.mtimes.remove(path);
         self.chunks.retain(|c| c.path != path);
+        had
     }
 
     fn put(&mut self, path: &str, m: i64, items: Vec<(String, Vec<f32>)>) -> Result<(), String> {
@@ -290,7 +295,8 @@ impl Semantic {
     }
 
     /// Zadanie w tle: model, a potem wektory nowych i zmienionych Notatek. `report` dostaje postęp.
-    pub fn run(&self, data_dir: &Path, vault: &Path, report: &dyn Fn(&Status)) -> Result<(), String> {
+    /// `skip`: Notatki ukryte przed AI; ich wektorów nie liczymy, a zapisane usuwamy.
+    pub fn run(&self, data_dir: &Path, vault: &Path, skip: &HashSet<String>, report: &dyn Fn(&Status)) -> Result<(), String> {
         self.ensure_model(data_dir, report)?;
         {
             let mut g = self.store.lock().unwrap();
@@ -308,8 +314,19 @@ impl Semantic {
             for p in gone {
                 st.remove(&p);
             }
+            // Notatki ukryte przed AI (także zaszyfrowane) nie mają wektorów; usunięte dane wymazujemy z pliku.
+            let mut purged = false;
+            for p in &paths {
+                if skip.contains(p) || crate::crypto::is_encrypted_note(&vault::head(&vault.join(p))) {
+                    purged |= st.remove(p);
+                }
+            }
+            if purged {
+                let _ = st.conn.execute_batch("VACUUM;");
+            }
             paths
                 .iter()
+                .filter(|p| !skip.contains(*p) && !crate::crypto::is_encrypted_note(&vault::head(&vault.join(p))))
                 .filter_map(|p| {
                     let m = mtime(&vault.join(p))?;
                     (st.mtimes.get(p) != Some(&m)).then(|| (p.clone(), m))
@@ -468,7 +485,7 @@ mod tests {
         let data = PathBuf::from(std::env::var("NW_DATA").unwrap());
         let s = Semantic::default();
         let t = std::time::Instant::now();
-        s.run(&data, &vault, &|st| eprintln!("  {} {}/{}", st.phase, st.done, st.total)).unwrap();
+        s.run(&data, &vault, &HashSet::new(), &|st| eprintln!("  {} {}/{}", st.phase, st.done, st.total)).unwrap();
         println!("gotowe w {:?}, Notatek {}", t.elapsed(), s.status().notes);
         let mut idx = crate::index::Index::build(&vault);
         let titles = |p: &str| idx.title(p);

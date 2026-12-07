@@ -136,10 +136,15 @@ impl Search {
         let (fm, body) = split_frontmatter(&raw);
         let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let title = vault::fm_value(fm, "title").filter(|t| !t.is_empty()).unwrap_or(stem);
-        let tags = index::note_tags(path, &raw).join(" ");
+        // Zaszyfrowana Notatka (ukryta przed AI) jest do znalezienia tylko po tytule: treści nie indeksujemy.
+        let (tags, text) = if crate::crypto::is_encrypted_note(&raw) {
+            (String::new(), String::new())
+        } else {
+            (index::note_tags(path, &raw).join(" "), plain_text(body))
+        };
         let _ = self.conn.execute(
             "INSERT INTO notes (path, title, folder, tags, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![path, title, folder_of(path), tags, plain_text(body)],
+            params![path, title, folder_of(path), tags, text],
         );
         if let Ok(m) = fs::metadata(vault.join(path)).and_then(|m| m.modified()) {
             self.mtimes.insert(path.to_string(), m);

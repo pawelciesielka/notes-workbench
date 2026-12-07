@@ -503,6 +503,22 @@ pub fn rename_folder_paths(vault: &Path, from: &str, to: &str) -> Result<(), Str
     Ok(())
 }
 
+/// Usuwa wszystkie Propozycje (także odrzucone) dotyczące tych Notatek: po zaszyfrowaniu ich treść
+/// nie może zostać jawnie w kolejce. Zwraca liczbę usuniętych.
+pub fn forget_notes(vault: &Path, notes: &[String]) -> Result<usize, String> {
+    if notes.is_empty() || !file_path(vault).exists() {
+        return Ok(0);
+    }
+    let mut f = load(vault)?;
+    let before = f.proposals.len();
+    f.proposals.retain(|p| !notes.contains(&p.note) && p.target.as_ref().is_none_or(|t| !notes.contains(t)));
+    let removed = before - f.proposals.len();
+    if removed > 0 {
+        save(vault, &f)?;
+    }
+    Ok(removed)
+}
+
 /// Usuwa z kolejki Propozycje dotyczące Notatek, których już nie ma (np. przeniesionych do Kosza).
 pub fn prune(vault: &Path, idx: &Index) -> Result<usize, String> {
     let mut f = load(vault)?;

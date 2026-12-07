@@ -4,6 +4,7 @@ mod mcp_setup;
 mod startlog;
 mod tools;
 
+use notes_core::crypto;
 use notes_core::index::{self, Index};
 use notes_core::proposals;
 use notes_core::search::{self, Search};
@@ -72,8 +73,9 @@ fn start_semantic(app: &AppHandle) {
             state.sem_again.store(false, Ordering::SeqCst);
             state.semantic.status.lock().unwrap().running = true;
             state.semantic.status.lock().unwrap().error = None;
+            let skip = state.with_index(|idx, _| idx.noai()).unwrap_or_default();
             let result = match state.vault() {
-                Ok(v) => state.semantic.run(&data_dir, &v, &|s| {
+                Ok(v) => state.semantic.run(&data_dir, &v, &skip, &|s| {
                     let _ = app.emit("semantic-status", s);
                 }),
                 Err(e) => Err(e),
@@ -177,6 +179,7 @@ fn set_vault(app: AppHandle, state: State<AppState>, path: String) -> Result<(),
     *state.index.lock().unwrap() = None;
     *state.search.lock().unwrap() = None;
     state.semantic.reset_store();
+    load_remembered_key(&PathBuf::from(s.vault.clone().unwrap_or_default()));
     save_settings(&app, &s)
 }
 
@@ -233,6 +236,8 @@ async fn vault_index(app: AppHandle, state: State<'_, AppState>, rebuild: bool) 
             .map_err(|e| e.to_string())?;
         *state.index.lock().unwrap() = Some(idx);
         state.with_search(|s, v| startlog::timed("indeks wyszukiwania: dogonienie zmian", || s.sync(v)))?;
+        // Pliki mogły zmienić się z zewnątrz (np. nowa Notatka w Folderze ukrytym przed AI).
+        startlog::timed("szyfrowanie: sprawdzenie Notatek ukrytych przed AI", || state.reconcile(None))?;
     }
     // Wektory dogonią zmiany w tle (liczy tylko zmienione Notatki).
     start_semantic(&app);
@@ -419,6 +424,7 @@ fn accept_proposals(app: AppHandle, state: State<AppState>, ids: Vec<u64>) -> Re
         state.reindex()?;
         start_semantic(&app);
     }
+    state.reconcile(None)?;
     Ok(res)
 }
 
@@ -436,13 +442,15 @@ fn reject_proposals(state: State<AppState>, ids: Vec<u64>) -> Result<(), String>
 fn set_noai(state: State<AppState>, path: String, on: bool) -> Result<vault::NoteData, String> {
     let n = vault::set_fm_tag(&state.vault()?, &path, index::NOAI_TAG, on)?;
     state.changed(None, Some(&path))?;
-    Ok(n)
+    state.reconcile(Some(vec![path.clone()]))?;
+    vault::read_note(&state.vault()?, &path).or(Ok(n))
 }
 
 #[tauri::command(async)]
 fn create_note(state: State<AppState>, folder: String, title: String) -> Result<String, String> {
     let p = vault::create_note(&state.vault()?, &folder, &title)?;
     state.changed(None, Some(&p))?;
+    state.reconcile(Some(vec![p.clone()]))?;
     Ok(p)
 }
 
@@ -457,6 +465,7 @@ fn trash_note(state: State<AppState>, path: String) -> Result<String, String> {
 fn restore_note(state: State<AppState>, path: String) -> Result<String, String> {
     let p = vault::restore_note(&state.vault()?, &path)?;
     state.changed(None, Some(&p))?;
+    state.reconcile(Some(vec![p.clone()]))?;
     Ok(p)
 }
 
@@ -467,6 +476,21 @@ impl AppState {
         *self.index.lock().unwrap() = Some(Index::build(&v));
         self.with_search(|s, v| s.sync(v))?;
         Ok(())
+    }
+
+    /// Szyfruje Notatki ukryte przed AI i odszyfrowuje pozostałe (`only`: tylko te ścieżki).
+    /// Bez odblokowanego klucza nic nie robi. Wyszukiwanie dogania zmienione pliki.
+    fn reconcile(&self, only: Option<Vec<String>>) -> Result<crypto::Reconciled, String> {
+        let r = self.with_index(|idx, v| crypto::reconcile(v, idx, only.as_deref()))??;
+        if !r.changed.is_empty() {
+            self.with_search(|s, v| {
+                for p in &r.changed {
+                    s.update(v, p);
+                }
+            })?;
+            startlog::mark(&format!("szyfrowanie: zaszyfrowano {}, odszyfrowano {}", r.encrypted, r.decrypted));
+        }
+        Ok(r)
     }
 }
 
@@ -489,6 +513,7 @@ fn rename_folder(app: AppHandle, state: State<AppState>, path: String, name: Str
     let vault = state.vault()?;
     let (p, fixed) = state.with_index(|idx, _| notes_core::ops::rename_folder(&vault, idx, &path, &name))??;
     state.reindex()?;
+    state.reconcile(None)?;
     start_semantic(&app);
     Ok(OpResult { path: p, fixed })
 }
@@ -498,6 +523,7 @@ fn move_note(app: AppHandle, state: State<AppState>, path: String, folder: Strin
     let vault = state.vault()?;
     let (p, fixed) = state.with_index(|idx, _| notes_core::ops::move_note(&vault, idx, &path, &folder))??;
     state.reindex()?;
+    state.reconcile(None)?;
     start_semantic(&app);
     Ok(OpResult { path: p, fixed })
 }
@@ -507,6 +533,7 @@ fn move_folder(app: AppHandle, state: State<AppState>, path: String, parent: Str
     let vault = state.vault()?;
     let (p, fixed) = state.with_index(|idx, _| notes_core::ops::move_folder(&vault, idx, &path, &parent))??;
     state.reindex()?;
+    state.reconcile(None)?;
     start_semantic(&app);
     Ok(OpResult { path: p, fixed })
 }
@@ -528,6 +555,7 @@ fn trash_folder(state: State<AppState>, path: String) -> Result<String, String> 
 fn restore_folder(app: AppHandle, state: State<AppState>, path: String) -> Result<String, String> {
     let p = notes_core::ops::restore_folder(&state.vault()?, &path)?;
     state.reindex()?;
+    state.reconcile(None)?;
     start_semantic(&app);
     Ok(p)
 }
@@ -536,6 +564,7 @@ fn restore_folder(app: AppHandle, state: State<AppState>, path: String) -> Resul
 fn set_folder_noai(state: State<AppState>, path: String, on: bool) -> Result<String, String> {
     let p = notes_core::ops::set_folder_noai(&state.vault()?, &path, on)?;
     state.reindex()?;
+    state.reconcile(None)?;
     Ok(p)
 }
 
@@ -577,9 +606,19 @@ fn reveal_vault(app: AppHandle, state: State<AppState>) -> Result<(), String> {
 /// Otwiera plik ze Skarbca (Załącznik) w domyślnym programie Windows.
 #[tauri::command(async)]
 fn open_vault_file(app: AppHandle, state: State<AppState>, path: String) -> Result<(), String> {
-    let p = vault::resolve(&state.vault()?, &path)?;
+    let mut p = vault::resolve(&state.vault()?, &path)?;
     if !p.exists() {
         return Err(format!("Nie ma pliku {}", p.display()));
+    }
+    // Zaszyfrowany Załącznik: odszyfrowana kopia w katalogu tymczasowym (czyszczonym przy starcie aplikacji).
+    if p.is_file() && fs::read(&p).is_ok_and(|b| crypto::is_encrypted_bytes(&b)) {
+        let data = crypto::read_file(&p)?;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir = decrypted_dir().join(format!("{stamp:x}"));
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let out = dir.join(p.file_name().unwrap_or_default());
+        fs::write(&out, data).map_err(|e| e.to_string())?;
+        p = out;
     }
     app.opener().open_path(p.to_string_lossy(), None::<&str>).map_err(|e| e.to_string())
 }
@@ -1037,6 +1076,133 @@ fn jarvis_report(state: State<AppState>, day: Option<String>) -> Result<(), Stri
 }
 
 /// Znacznik z interfejsu (np. „drzewo wyświetlone”) do dziennika startu.
+// ---------- Szyfrowanie Notatek ukrytych przed AI ----------
+
+const CRED_SERVICE: &str = "Notes Workbench (szyfrowanie)";
+
+/// Katalog na odszyfrowane kopie Załączników otwieranych w innych programach.
+fn decrypted_dir() -> PathBuf {
+    std::env::temp_dir().join("notes-workbench-odszyfrowane")
+}
+
+fn cred(vault: &std::path::Path) -> Option<keyring::Entry> {
+    keyring::Entry::new(CRED_SERVICE, &crypto::vault_id(vault)?).ok()
+}
+
+/// Klucz zapamiętany w Menedżerze poświadczeń Windows dla tego Skarbca (jeśli pasuje).
+fn load_remembered_key(vault: &std::path::Path) {
+    use base64::Engine;
+    crypto::set_key(None);
+    let Some(e) = cred(vault) else { return };
+    let Ok(s) = e.get_password() else { return };
+    let Ok(b) = base64::engine::general_purpose::STANDARD.decode(s.trim()) else { return };
+    if let Ok(k) = <crypto::Key>::try_from(b.as_slice()) {
+        if crypto::verify(vault, &k) {
+            crypto::set_key(Some(k));
+        }
+    }
+}
+
+fn remember_key(vault: &std::path::Path, key: &crypto::Key, remember: bool) -> Result<(), String> {
+    use base64::Engine;
+    let e = cred(vault).ok_or("Brak identyfikatora Skarbca")?;
+    if remember {
+        e.set_password(&base64::engine::general_purpose::STANDARD.encode(key)).map_err(|e| format!("Menedżer poświadczeń: {e}"))
+    } else {
+        let _ = e.delete_credential();
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct CryptoStatus {
+    /// W Skarbcu ustawiono hasło.
+    configured: bool,
+    /// Klucz jest w pamięci aplikacji (zaszyfrowane Notatki da się czytać).
+    unlocked: bool,
+    /// Klucz zapamiętany na tym komputerze (Menedżer poświadczeń Windows).
+    remembered: bool,
+    /// Zaszyfrowane Notatki.
+    encrypted: usize,
+    /// Notatki ukryte przed AI, jeszcze niezaszyfrowane (brak hasła albo klucza).
+    pending: usize,
+}
+
+fn status_of(state: &AppState) -> Result<CryptoStatus, String> {
+    let v = state.vault()?;
+    let (encrypted, pending) = state.with_index(|idx, v| crypto::counts(v, idx))?;
+    Ok(CryptoStatus {
+        configured: crypto::configured(&v),
+        unlocked: crypto::key().is_some(),
+        remembered: cred(&v).is_some_and(|e| e.get_password().is_ok()),
+        encrypted,
+        pending,
+    })
+}
+
+#[tauri::command(async)]
+fn crypto_status(state: State<AppState>) -> Result<CryptoStatus, String> {
+    status_of(&state)
+}
+
+/// Po zmianie klucza: indeks z odszyfrowanej treści (Linki, Tagi), szyfrowanie zaległych Notatek, wektory.
+fn after_key_change(app: &AppHandle, state: &AppState) -> Result<CryptoStatus, String> {
+    state.reindex()?;
+    state.reconcile(None)?;
+    start_semantic(app);
+    status_of(state)
+}
+
+/// Ustawia hasło (pierwszy raz w tym Skarbcu) i szyfruje Notatki ukryte przed AI.
+#[tauri::command(async)]
+fn crypto_setup(app: AppHandle, state: State<AppState>, password: String, remember: bool) -> Result<CryptoStatus, String> {
+    let v = state.vault()?;
+    let k = crypto::setup(&v, &password)?;
+    crypto::set_key(Some(k));
+    remember_key(&v, &k, remember)?;
+    after_key_change(&app, &state)
+}
+
+/// Odblokowuje szyfrowanie hasłem (np. na innym komputerze).
+#[tauri::command(async)]
+fn crypto_unlock(app: AppHandle, state: State<AppState>, password: String, remember: bool) -> Result<CryptoStatus, String> {
+    let v = state.vault()?;
+    let k = crypto::unlock(&v, &password)?;
+    crypto::set_key(Some(k));
+    remember_key(&v, &k, remember)?;
+    after_key_change(&app, &state)
+}
+
+#[tauri::command(async)]
+fn crypto_change(state: State<AppState>, old: String, new: String) -> Result<CryptoStatus, String> {
+    crypto::change_password(&state.vault()?, &old, &new)?;
+    status_of(&state)
+}
+
+/// Zapomina klucz na tym komputerze: zaszyfrowane Notatki są zablokowane do ponownego podania hasła.
+#[tauri::command(async)]
+fn crypto_forget(app: AppHandle, state: State<AppState>) -> Result<CryptoStatus, String> {
+    let v = state.vault()?;
+    if let Some(e) = cred(&v) {
+        let _ = e.delete_credential();
+    }
+    crypto::set_key(None);
+    let _ = fs::remove_dir_all(decrypted_dir());
+    after_key_change(&app, &state)
+}
+
+/// Wyłącza szyfrowanie: odszyfrowuje wszystkie Notatki i usuwa hasło ze Skarbca.
+#[tauri::command(async)]
+fn crypto_disable(app: AppHandle, state: State<AppState>, password: String) -> Result<CryptoStatus, String> {
+    let v = state.vault()?;
+    let e = cred(&v);
+    crypto::disable(&v, &password)?;
+    if let Some(e) = e {
+        let _ = e.delete_credential();
+    }
+    after_key_change(&app, &state)
+}
+
 #[tauri::command(async)]
 fn start_mark(label: String) {
     startlog::mark(&format!("interfejs: {label}"));
@@ -1074,6 +1240,10 @@ pub fn run(brief_mode: bool) {
                     }
                 }
             }
+            let _ = fs::remove_dir_all(decrypted_dir());
+            if let Ok(v) = app.state::<AppState>().vault() {
+                startlog::timed("szyfrowanie: zapamiętany klucz", || load_remembered_key(&v));
+            }
             // Serwer MCP podłączony wcześniej: po aktualizacji aplikacji kopia serwera dostaje nową wersję
             // (gdy Claude akurat go używa, kopia zostaje i odświeży się przy następnym uruchomieniu).
             if mcp_setup::server_path().exists() {
@@ -1097,7 +1267,7 @@ pub fn run(brief_mode: bool) {
             let Ok(root) = state.vault() else { return respond(404, "text/plain", Vec::new()) };
             let raw = req.uri().path();
             let decoded = urlencoding::decode(raw).map(|s| s.into_owned()).unwrap_or_else(|_| raw.to_string());
-            match vault::resolve(&root, &decoded).and_then(|p| fs::read(&p).map(|b| (p, b)).map_err(|e| e.to_string())) {
+            match vault::resolve(&root, &decoded).and_then(|p| crypto::read_file(&p).map(|b| (p, b))) {
                 Ok((p, bytes)) => respond(200, vault::mime(&p), bytes),
                 Err(_) => respond(404, "text/plain", Vec::new()),
             }
@@ -1144,6 +1314,12 @@ pub fn run(brief_mode: bool) {
             trash_folder,
             restore_folder,
             set_folder_noai,
+            crypto_status,
+            crypto_setup,
+            crypto_unlock,
+            crypto_change,
+            crypto_forget,
+            crypto_disable,
             open_link,
             app_mode,
             brief_config,
