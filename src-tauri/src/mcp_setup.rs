@@ -51,10 +51,19 @@ pub fn server_args(vault: &str) -> Vec<String> {
 }
 
 /// Kopiuje bieżącą aplikację jako serwer, jeśli kopia jest starsza albo jej nie ma.
-/// Gdy kopia jest w użyciu (działa w Claude), zostawiamy ją: zaktualizuje się przy kolejnym podłączeniu.
+/// Gdy kopia jest w użyciu (działa w Claude), Windows nie pozwala jej nadpisać, ale pozwala przemianować:
+/// odkładamy ją jako `.old`, a działające procesy dalej z niej korzystają. Nowe uruchomienia dostają nową wersję.
 pub fn install_server() -> Result<PathBuf, String> {
     let src = std::env::current_exe().map_err(|e| e.to_string())?;
     let dst = server_path();
+    // Sprzątanie po poprzednich podmianach; nieudane, gdy stara kopia wciąż działa.
+    if let Ok(dir) = fs::read_dir(dst.parent().unwrap()) {
+        for e in dir.flatten() {
+            if e.file_name().to_string_lossy().starts_with("notes-workbench-mcp.exe.old") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
     let meta = |p: &Path| fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
     if let (Some((sl, sm)), Some((dl, dm))) = (meta(&src), meta(&dst)) {
         if sl == dl && dm >= sm {
@@ -64,13 +73,25 @@ pub fn install_server() -> Result<PathBuf, String> {
     fs::create_dir_all(dst.parent().unwrap()).map_err(|e| e.to_string())?;
     let tmp = dst.with_extension("exe.new");
     fs::copy(&src, &tmp).map_err(|e| format!("Kopiowanie serwera: {e}"))?;
-    match fs::rename(&tmp, &dst) {
+    if fs::rename(&tmp, &dst).is_ok() {
+        return Ok(dst);
+    }
+    // Kopia zablokowana przez działający serwer: odsuwamy ją pod unikalną nazwą i wstawiamy nową.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    let old = dst.with_extension(format!("exe.old-{stamp}"));
+    let moved = fs::rename(&dst, &old).and_then(|()| fs::rename(&tmp, &dst));
+    match moved {
         Ok(()) => Ok(dst),
-        Err(_) if dst.exists() => {
+        Err(e) => {
             let _ = fs::remove_file(&tmp);
-            Ok(dst)
+            if !dst.exists() && old.exists() {
+                let _ = fs::rename(&old, &dst);
+            }
+            Err(format!("Zapis serwera {}: {e}", dst.display()))
         }
-        Err(e) => Err(format!("Zapis serwera {}: {e}", dst.display())),
     }
 }
 
