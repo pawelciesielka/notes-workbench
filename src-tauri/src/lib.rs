@@ -354,10 +354,16 @@ fn add_attachment(state: State<AppState>, request: tauri::ipc::Request<'_>) -> R
 }
 
 #[tauri::command(async)]
-fn set_note_title(state: State<AppState>, path: String, title: String) -> Result<vault::NoteData, String> {
-    let n = vault::set_title(&state.vault()?, &path, &title)?;
+fn set_note_title(app: AppHandle, state: State<AppState>, path: String, title: String) -> Result<vault::NoteData, String> {
+    let v = state.vault()?;
+    let n = vault::set_title(&v, &path, &title)?;
     state.changed(None, Some(&path))?;
-    Ok(n)
+    // Nazwa pliku podąża za tytułem (Linki w innych Notatkach są poprawiane).
+    let (done, _) = state.with_index(|idx, v| notes_core::ops::rename_to_titles(v, idx, &[path.clone()]))??;
+    let Some((_, new)) = done.into_iter().next() else { return Ok(n) };
+    state.reindex()?;
+    start_semantic(&app);
+    vault::read_note(&v, &new)
 }
 
 #[derive(Serialize)]
@@ -1076,6 +1082,46 @@ fn jarvis_report(state: State<AppState>, day: Option<String>) -> Result<(), Stri
 }
 
 /// Znacznik z interfejsu (np. „drzewo wyświetlone”) do dziennika startu.
+/// Folder pomijany przy jednorazowej zmianie nazw (wpisy Dziennika tworzy skrypt po dacie w nazwie pliku).
+const MIGRATE_SKIP: &str = "Dziennik";
+
+/// Jednorazowo (na Skarbiec): nazwy plików Notatek zgodne z tytułami. Lista zmian zostaje w
+/// `.notes-workbench/nazwy-plikow-z-tytulow.json`. Gdy Skarbiec ma zaszyfrowane Notatki, czeka na klucz,
+/// żeby poprawić także Linki w nich.
+fn migrate_names(state: &AppState) -> Result<(), String> {
+    let v = state.vault()?;
+    let marker = v.join(vault::APP_DIR).join("nazwy-plikow-z-tytulow.json");
+    if marker.exists() || (crypto::configured(&v) && crypto::key().is_none()) {
+        return Ok(());
+    }
+    // Pomijamy Dziennik i Folder briefu: tworzą je narzędzia, które szukają plików po dacie w nazwie.
+    let mut skip = vec![MIGRATE_SKIP.to_string()];
+    if let Some(b) = state.settings.lock().unwrap().brief_dir.clone() {
+        if let Ok(rel) = std::path::Path::new(&b).strip_prefix(&v) {
+            skip.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    let skipped = |p: &str| skip.iter().any(|d| !d.is_empty() && (p.starts_with(&format!("{d}/")) || p == format!("{d}.md")));
+    let (done, fixed) = state.with_index(|idx, v| {
+        let paths: Vec<String> = idx.paths().into_iter().filter(|p| !skipped(p)).collect();
+        notes_core::ops::rename_to_titles(v, idx, &paths)
+    })??;
+    let log = serde_json::json!({
+        "pominiete_foldery": skip,
+        "data": chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        "poprawione_linki_w_notatkach": fixed,
+        "zmiany": done.iter().map(|(a, b)| serde_json::json!({ "bylo": a, "jest": b })).collect::<Vec<_>>(),
+    });
+    fs::create_dir_all(marker.parent().unwrap()).map_err(|e| e.to_string())?;
+    fs::write(&marker, serde_json::to_string_pretty(&log).unwrap()).map_err(|e| e.to_string())?;
+    startlog::mark(&format!("nazwy plików z tytułów: zmieniono {}, poprawiono Linki w {fixed}", done.len()));
+    if !done.is_empty() {
+        *state.index.lock().unwrap() = None;
+        *state.search.lock().unwrap() = None;
+    }
+    Ok(())
+}
+
 // ---------- Szyfrowanie Notatek ukrytych przed AI ----------
 
 const CRED_SERVICE: &str = "Notes Workbench (szyfrowanie)";
@@ -1147,6 +1193,8 @@ fn crypto_status(state: State<AppState>) -> Result<CryptoStatus, String> {
 
 /// Po zmianie klucza: indeks z odszyfrowanej treści (Linki, Tagi), szyfrowanie zaległych Notatek, wektory.
 fn after_key_change(app: &AppHandle, state: &AppState) -> Result<CryptoStatus, String> {
+    // Jednorazowa zmiana nazw czekała na klucz (Linki w zaszyfrowanych Notatkach).
+    migrate_names(state)?;
     state.reindex()?;
     state.reconcile(None)?;
     start_semantic(app);
@@ -1243,6 +1291,9 @@ pub fn run(brief_mode: bool) {
             let _ = fs::remove_dir_all(decrypted_dir());
             if let Ok(v) = app.state::<AppState>().vault() {
                 startlog::timed("szyfrowanie: zapamiętany klucz", || load_remembered_key(&v));
+                if let Err(e) = startlog::timed("nazwy plików z tytułów", || migrate_names(&app.state::<AppState>())) {
+                    startlog::mark(&format!("nazwy plików z tytułów: błąd {e}"));
+                }
             }
             // Serwer MCP podłączony wcześniej: po aktualizacji aplikacji kopia serwera dostaje nową wersję
             // (gdy Claude akurat go używa, kopia zostaje i odświeży się przy następnym uruchomieniu).

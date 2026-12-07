@@ -221,6 +221,90 @@ pub fn move_note(vault: &Path, idx: &Index, path: &str, folder: &str) -> Result<
     Ok((new, fixed))
 }
 
+/// Nazwa pliku, jaką powinna mieć Notatka o tym tytule (bez `.md`), albo `None`, gdy obecna jest zgodna
+/// albo Notatki nie należy przemianowywać (Kosz, Notatka folderu, brak tytułu).
+fn title_stem(vault: &Path, path: &str) -> Option<String> {
+    if path.starts_with(&format!("{TRASH_DIR}/")) || path.starts_with(&format!("{APP_DIR}/")) {
+        return None;
+    }
+    let dir = parent_rel(path);
+    let old = stem(path);
+    // Notatka folderu musi mieć nazwę swojego Folderu.
+    if !dir.is_empty() && last(dir) == old {
+        return None;
+    }
+    let head = vault::head(&resolve(vault, path).ok()?);
+    let (fm, _) = vault::split_frontmatter(&head);
+    let title = vault::fm_value(fm, "title").filter(|t| !t.trim().is_empty())?;
+    let base = amno_import::names::sanitize(&title);
+    if base.is_empty() || old == base {
+        return None;
+    }
+    // „Tytuł (2)”: ten sam tytuł co inna Notatka w Folderze, nazwa już jest zgodna.
+    if old.strip_prefix(&format!("{base} (")).and_then(|r| r.strip_suffix(')')).is_some_and(|n| n.parse::<u32>().is_ok()) {
+        return None;
+    }
+    Some(base)
+}
+
+/// Zmienia nazwy plików Notatek tak, żeby odpowiadały ich tytułom (z Załącznikami `<nazwa>.assets`).
+/// Poprawia odnośniki Notatki do własnych Załączników, Linki w innych Notatkach i kolejkę Propozycji.
+/// `idx` to indeks sprzed zmian. Zwraca pary (stara, nowa ścieżka) i liczbę Notatek z poprawionymi Linkami.
+/// Notatki, których nie da się bezpiecznie przemianować (zaszyfrowana z Załącznikami bez klucza), pomija.
+pub fn rename_to_titles(vault: &Path, idx: &Index, paths: &[String]) -> Result<(Vec<(String, String)>, usize), String> {
+    let mut moved = HashMap::new();
+    let mut done = Vec::new();
+    for path in paths {
+        let Some(base) = title_stem(vault, path) else { continue };
+        let dir = parent_rel(path);
+        let old = stem(path).to_string();
+        let abs = resolve(vault, path)?;
+        let dir_abs = abs.parent().ok_or("Brak katalogu Notatki")?.to_path_buf();
+        let assets = dir_abs.join(format!("{old}.assets"));
+        let has_assets = assets.is_dir();
+        if has_assets && crate::crypto::is_encrypted_note(&vault::head(&abs)) && crate::crypto::key().is_none() {
+            continue;
+        }
+        let mut used = used_names(&dir_abs);
+        used.remove(&format!("{old}.md").to_lowercase());
+        used.remove(&format!("{old}.assets").to_lowercase());
+        if !dir.is_empty() {
+            // Nazwa Folderu zarezerwowana dla Notatki folderu.
+            used.insert(format!("{}.md", last(dir)).to_lowercase());
+        }
+        let new = amno_import::names::unique(&base, &[".md", ".assets"], &mut used);
+        if new == old {
+            continue;
+        }
+        let new_abs = dir_abs.join(format!("{new}.md"));
+        fs::rename(&abs, &new_abs).map_err(|e| format!("{}: {e}", abs.display()))?;
+        if has_assets {
+            fs::rename(&assets, dir_abs.join(format!("{new}.assets"))).map_err(|e| format!("{}: {e}", assets.display()))?;
+            let enc = amno_import::names::enc_url_path;
+            let pairs = [
+                (format!("{old}.assets/"), format!("{new}.assets/")),
+                (enc(&format!("{old}.assets/")), enc(&format!("{new}.assets/"))),
+            ];
+            vault::rewrite(&new_abs, |raw| {
+                let mut s = raw.to_string();
+                for (a, b) in &pairs {
+                    s = s.replace(a.as_str(), b);
+                }
+                s
+            })?;
+        }
+        let new_path = join(dir, &format!("{new}.md"));
+        moved.insert(path.clone(), new_path.clone());
+        done.push((path.clone(), new_path));
+    }
+    if moved.is_empty() {
+        return Ok((done, 0));
+    }
+    let fixed = fix_links(vault, idx, &moved);
+    after_move(vault, None, &moved);
+    Ok((done, fixed))
+}
+
 /// Odstęp numeracji Kolejności: zostawia miejsce na wstawianie bez przenumerowania sąsiadów.
 const ORDER_STEP: i64 = 10;
 
@@ -363,6 +447,54 @@ mod tests {
         assert!(err.contains("otwarte w innym programie"), "{err}");
         drop(lock);
         assert_eq!(rename_folder(&dir, &idx, "Zajety", "Wolny").unwrap().0, "Wolny");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renames_files_to_titles() {
+        let dir = std::env::temp_dir().join(format!("nw-ops-title-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write(&dir, "F/Nowa Notatka.md", "---
+title: \"PZU: polisa\"
+---
+
+![skan](Nowa%20Notatka.assets/a.png) [x](Nowa Notatka.assets/b.pdf)
+");
+        write(&dir, "F/Nowa Notatka.assets/a.png", "png");
+        write(&dir, "F/F.md", "---
+title: \"Inny tytuł Folderu\"
+---
+
+opis
+");
+        write(&dir, "F/Druga.md", "---
+title: \"F\"
+---
+
+x
+");
+        write(&dir, "F/Zgodna (2).md", "---
+title: \"Zgodna\"
+---
+
+x
+");
+        write(&dir, "Linki.md", "[[Nowa Notatka]] [[F/Nowa Notatka|alias]] [[Druga]]
+");
+        let idx = Index::build(&dir);
+        let (done, fixed) = rename_to_titles(&dir, &idx, &idx.paths()).unwrap();
+        let mut done: Vec<_> = done.into_iter().map(|(_, n)| n).collect();
+        done.sort();
+        // Notatka folderu i nazwa „(2)” bez zmian; tytuł równy nazwie Folderu nie zabiera nazwy Notatki folderu.
+        assert_eq!(done, vec!["F/F (2).md".to_string(), "F/PZU_ polisa.md".to_string()]);
+        assert_eq!(fixed, 1);
+        assert!(dir.join("F/PZU_ polisa.assets/a.png").is_file());
+        let body = fs::read_to_string(dir.join("F/PZU_ polisa.md")).unwrap();
+        assert!(body.contains("](PZU_%20polisa.assets/a.png)") && body.contains("](PZU_ polisa.assets/b.pdf)"), "{body}");
+        assert_eq!(fs::read_to_string(dir.join("Linki.md")).unwrap(), "[[PZU_ polisa]] [[F/PZU_ polisa|alias]] [[F (2)]]
+");
+        let idx = Index::build(&dir);
+        assert!(rename_to_titles(&dir, &idx, &idx.paths()).unwrap().0.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -332,13 +332,14 @@ export default function App() {
               label="Tytuł"
               initial={n.title}
               okLabel="Zmień"
-              hint="Nazwa pliku zostaje ta sama, więc Linki do Notatki działają dalej."
+              hint="Nazwa pliku zmieni się razem z tytułem; Linki w innych Notatkach zostaną poprawione."
               onClose={closeDialog}
               onOk={(t) =>
                 run(async () => {
-                  await api.setTitle(n.path, t);
+                  const r = await api.setTitle(n.path, t);
                   onChanged(true);
-                  setReloadKey((k) => k + 1);
+                  if (r.path !== n.path) followMove(n.path, r.path, false);
+                  else setReloadKey((k) => k + 1);
                 })
               }
             />,
@@ -831,6 +832,10 @@ export default function App() {
             onOpen={openNote}
             onTag={openTag}
             onChanged={onChanged}
+            onRenamed={(from, to) => {
+              if (vault) moveViewed(vault, from, to, false);
+              openNote(to, true);
+            }}
           />
         )}
         {main.kind === "graph" && (

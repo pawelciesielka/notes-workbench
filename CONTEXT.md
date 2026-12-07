@@ -11,7 +11,7 @@ Katalog z Notatkami, Folderami i Załącznikami, który jest jedynym źródłem 
 _Unikaj_: vault, baza, repozytorium
 
 **Notatka**:
-Pojedynczy dokument Markdown w Skarbcu, z tytułem, który może różnić się od nazwy pliku.
+Pojedynczy dokument Markdown w Skarbcu; nazwa pliku powstaje z tytułu i zmienia się razem z nim (znaki niedozwolone w nazwach plików są zamieniane, a powtórzony tytuł w Folderze dostaje dopisek „(2)”). Wyjątek: Notatka folderu ma nazwę swojego Folderu.
 _Unikaj_: strona, wpis, plik (w znaczeniu domenowym)
 
 **Folder**:

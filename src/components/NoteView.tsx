@@ -37,11 +37,13 @@ type Props = {
   onTag: (tag: string) => void;
   /** Zmieniły się pliki Skarbca: `tree` gdy trzeba odświeżyć drzewo (tytuł, nowa Notatka). */
   onChanged: (tree: boolean) => void;
+  /** Zmiana tytułu zmieniła nazwę pliku Notatki. */
+  onRenamed: (from: string, to: string) => void;
 };
 
 type SaveState = "saved" | "dirty" | "saving" | "error";
 
-export function NoteView({ path, summary, startEditing, onError, onOpen, onTag, onChanged }: Props) {
+export function NoteView({ path, summary, startEditing, onError, onOpen, onTag, onChanged, onRenamed }: Props) {
   const [note, setNote] = useState<NoteData | null>(null);
   const [links, setLinks] = useState<NoteLinks | null>(null);
   const [edit, setEdit] = useState(!!startEditing);
@@ -299,7 +301,13 @@ export function NoteView({ path, summary, startEditing, onError, onOpen, onTag, 
   const commitTitle = async () => {
     if (title.trim() === note.title) return;
     try {
+      await flush();
       const n = await api.setTitle(path, title);
+      if (n.path !== path) {
+        onChanged(true);
+        onRenamed(path, n.path);
+        return;
+      }
       ref.current.raw = n.raw;
       setNote(n);
       setTitle(n.title);
