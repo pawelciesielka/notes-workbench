@@ -62,6 +62,22 @@ fn clip(s: &str, max: usize) -> String {
     format!("{}\n\n[… obcięto: Notatka ma {} znaków, pokazano pierwsze {}]", &s[..cut], s.chars().count(), s[..cut].chars().count())
 }
 
+/// Fragment treści od znaku `offset`, najwyżej `max` znaków (liczonych jako znaki, nie bajty).
+/// Zwraca fragment i, jeśli treść trwa dalej, offset następnego fragmentu.
+fn page(body: &str, offset: usize, max: usize) -> (&str, Option<usize>) {
+    let byte_at = |n: usize| body.char_indices().nth(n).map(|(i, _)| i).unwrap_or(body.len());
+    let start = byte_at(offset);
+    let rest = &body[start..];
+    match rest.char_indices().nth(max) {
+        None => (rest, None),
+        Some((end, _)) => {
+            // Tniemy po ostatnim końcu linii w drugiej połowie fragmentu, żeby nie rozrywać zdań i tabel.
+            let cut = rest[..end].rfind('\n').filter(|&i| i > end / 2).map(|i| i + 1).unwrap_or(end);
+            (&rest[..cut], Some(offset + rest[..cut].chars().count()))
+        }
+    }
+}
+
 fn hl(s: &str) -> String {
     s.replace(HL_START, "**").replace(HL_END, "**").replace('\n', " ")
 }
@@ -221,6 +237,20 @@ impl Server {
             "read_note" => {
                 let path = self.find_note(&s("path"))?;
                 let n = vault::read_note(&vault, &path)?;
+                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let total = n.body.chars().count();
+                if offset > 0 {
+                    if offset >= total {
+                        return Err(format!("offset {offset} jest poza treścią (Notatka ma {total} znaków treści)."));
+                    }
+                    let (chunk, next) = page(&n.body, offset, MAX_TEXT);
+                    let end = next.unwrap_or(total);
+                    let tail = match next {
+                        Some(o) => format!("\n\n[… ciąg dalszy: read_note z offset={o}]"),
+                        None => "\n\n[koniec Notatki]".into(),
+                    };
+                    return Ok(format!("# {}\npath: {path}\nfragment treści: znaki {offset}–{end} z {total}\n\n---\n\n{chunk}{tail}", n.title));
+                }
                 let mut links = self.idx().note_links(&path, &n.raw);
                 links.backlinks.retain(|b| !self.noai.contains(&b.path));
                 let mut head = format!("# {}\npath: {path}\n", n.title);
@@ -247,7 +277,14 @@ impl Server {
                 }
                 head += "\n---\n\n";
                 let fm = if n.frontmatter.trim().is_empty() { String::new() } else { format!("frontmatter:\n{}\n\n", n.frontmatter.trim_end()) };
-                Ok(clip(&format!("{head}{fm}{}", n.body), MAX_TEXT))
+                let (chunk, next) = page(&n.body, 0, MAX_TEXT);
+                let tail = match next {
+                    Some(o) => format!(
+                        "\n\n[… pokazano znaki 0–{o} z {total} treści. Ciąg dalszy: read_note z offset={o}; czytaj dalej, aż zobaczysz [koniec Notatki]]"
+                    ),
+                    None => String::new(),
+                };
+                Ok(format!("{head}{fm}{chunk}{tail}"))
             }
             "list_notes" => {
                 let folder = s("folder").replace('\\', "/").trim_matches('/').to_string();
@@ -640,10 +677,15 @@ Write queries in Polish for best results. Returns titles, paths and snippets; us
             "name": "read_note",
             "title": "Czytaj Notatkę",
             "description": "Read one note: title, tags, backlinks, attachment names, frontmatter and the full Markdown body. \
-'path' may be the vault path from search/list results, the file name or the exact title.",
+'path' may be the vault path from search/list results, the file name or the exact title. \
+Long bodies come in parts of up to 60000 characters: when the result ends with a 'read_note z offset=N' hint, \
+call read_note again with that offset (and the same path) until you reach '[koniec Notatki]'.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "path": { "type": "string" } },
+                "properties": {
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Character offset in the body to continue reading from (from the previous part's hint)" }
+                },
                 "required": ["path"]
             },
             "annotations": ro
@@ -978,5 +1020,33 @@ pub fn serve(args: impl IntoIterator<Item = String>) {
             let _ = writeln!(stdout, "{r}");
             let _ = stdout.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page;
+
+    #[test]
+    fn page_skleja_sie_w_cala_tresc() {
+        let body: String = (0..5000).map(|i| format!("Linia {i} zażółć gęślą jaźń\n")).collect();
+        let mut out = String::new();
+        let mut off = 0;
+        loop {
+            let (chunk, next) = page(&body, off, 1000);
+            assert!(chunk.chars().count() <= 1000);
+            out += chunk;
+            match next {
+                Some(o) => off = o,
+                None => break,
+            }
+        }
+        assert_eq!(out, body);
+    }
+
+    #[test]
+    fn page_krotka_tresc_w_calosci() {
+        assert_eq!(page("ąę", 0, 10), ("ąę", None));
+        assert_eq!(page("abcdef", 2, 10), ("cdef", None));
     }
 }
