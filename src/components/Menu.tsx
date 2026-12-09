@@ -153,7 +153,8 @@ function norm(s: string): string {
 export function FolderPicker(props: {
   title: string;
   tree: TreeNode[];
-  current: string;
+  /** Folder, w którym już leży przenoszone (wyszarzony); `null`, gdy przenoszone leżą w różnych Folderach. */
+  current: string | null;
   onPick: (folder: string) => void;
   onClose: () => void;
 }) {

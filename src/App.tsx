@@ -17,7 +17,7 @@ import { RecentView } from "./components/RecentView";
 import { markViewed, moveViewed } from "./lib/recent";
 import { useTheme, type ThemeMode } from "./lib/theme";
 import { ContextMenu, FolderPicker, PromptDialog, type MenuItem } from "./components/Menu";
-import { sortItems } from "./components/Tree";
+import { countLabel, sortItems } from "./components/Tree";
 import { SORT_LABELS, useTreeSort } from "./lib/treeSort";
 import { SIDEBAR_DEFAULT, useSidebarWidth } from "./lib/sidebarWidth";
 import { UpdateBanner, UpdateFooter, useUpdates } from "./components/Updates";
@@ -296,24 +296,80 @@ export default function App() {
    * Przeciągnięcie w drzewie: Notatka albo Folder do Folderu `folder` (`""` to główny poziom), a gdy podano
    * `before`, także na to miejsce w Kolejności (przed tą ścieżką, `null` na końcu).
    */
-  const onTreeMove = (n: TreeNode, folder: string, before?: string | null) =>
+  const onTreeMove = (nodes: TreeNode[], folder: string, before?: string | null) =>
     run(async () => {
-      const isFolder = n.kind === "folder";
-      const moving = folder !== folderOf(n.path);
-      let path = n.path;
+      let moved = 0;
       let fixed = 0;
-      if (moving) {
-        const r = isFolder ? await api.moveFolder(n.path, folder) : await api.moveNote(n.path, folder);
-        path = r.path;
-        fixed = r.fixed;
+      // Po kolei: każdy staje przed `before`, więc zaznaczone zachowują między sobą kolejność z drzewa.
+      try {
+        for (const n of nodes) {
+          const isFolder = n.kind === "folder";
+          const moving = folder !== folderOf(n.path);
+          let path = n.path;
+          if (moving) {
+            const r = isFolder ? await api.moveFolder(n.path, folder) : await api.moveNote(n.path, folder);
+            path = r.path;
+            fixed += r.fixed;
+            moved++;
+            followMove(n.path, path, isFolder);
+          }
+          if (before !== undefined) await api.setPosition(path, before);
+        }
+      } finally {
+        onChanged(true);
+        // Kolejność zapisuje się we frontmatterze, więc otwarta Notatka musi wczytać nową wersję pliku.
+        if (!moved) setReloadKey((k) => k + 1);
       }
-      if (before !== undefined) await api.setPosition(path, before);
-      onChanged(true);
-      if (moving) followMove(n.path, path, isFolder);
-      // Kolejność zapisuje się we frontmatterze, więc otwarta Notatka musi wczytać nową wersję pliku.
-      else setReloadKey((k) => k + 1);
-      setInfo(moving ? `Przeniesiono „${n.title}” do ${folder || "głównego poziomu"}.${fixedMsg(fixed)}` : `Zmieniono Kolejność „${n.title}”.`);
+      const what = nodes.length === 1 ? `„${nodes[0].title}”` : countLabel(nodes);
+      setInfo(moved ? `Przeniesiono ${what} do ${folder || "głównego poziomu"}.${fixedMsg(fixed)}` : `Zmieniono Kolejność: ${what}.`);
     });
+
+  /** Menu kontekstowe dla kilku zaznaczonych węzłów (Ctrl / Shift + klik w drzewie). */
+  const groupMenu = (nodes: TreeNode[]): MenuItem[] => {
+    const label = countLabel(nodes);
+    const notes = nodes.filter((n) => n.kind === "note");
+    return [
+      {
+        label: `Przenieś ${label} do Folderu…`,
+        icon: <MoveIcon size={15} />,
+        onClick: () =>
+          setDialog(
+            <FolderPicker
+              title={`Przenieś ${label}`}
+              tree={tree}
+              current={nodes.every((n) => folderOf(n.path) === folderOf(nodes[0].path)) ? folderOf(nodes[0].path) : null}
+              onClose={closeDialog}
+              onPick={(f) => {
+                const bad = nodes.find((n) => n.kind === "folder" && (f === n.path || f.startsWith(n.path + "/")));
+                if (bad) return setError(`Nie można przenieść Folderu „${bad.title}” do niego samego.`);
+                onTreeMove(nodes, f);
+              }}
+            />,
+          ),
+      },
+      ...(notes.length === nodes.length
+        ? [
+            { separator: true } as MenuItem,
+            {
+              label: `Przenieś ${label} do Kosza`,
+              icon: <TrashIcon size={15} />,
+              danger: true,
+              onClick: () =>
+                run(async () => {
+                  if (!(await ask(`Przenieść ${label} do Kosza? Można je potem przywrócić.`, { title: "Do Kosza", kind: "warning" })))
+                    return;
+                  try {
+                    for (const n of notes) await api.trashNote(n.path);
+                  } finally {
+                    onChanged(true);
+                  }
+                  if (openPath && notes.some((n) => n.path === openPath)) setMain({ kind: "empty" });
+                }),
+            },
+          ]
+        : []),
+    ];
+  };
 
   const noteMenu = (n: TreeNode): MenuItem[] => {
     const locked = summary?.noai.includes(n.path) ?? false;
@@ -541,7 +597,8 @@ export default function App() {
     { label: "Pokaż Skarbiec w Eksploratorze", icon: <FolderOpenAction size={15} />, onClick: () => run(() => api.revealVault()) },
   ];
 
-  const onTreeMenu = (n: TreeNode | null, x: number, y: number) => {
+  const onTreeMenu = (n: TreeNode | null, x: number, y: number, group?: TreeNode[]) => {
+    if (group && side !== "trash") return setMenu({ x, y, items: groupMenu(group) });
     let items =
       side === "trash" ? (n ? trashMenu(n) : []) : !n ? rootMenu() : n.kind === "folder" ? folderMenu(n) : noteMenu(n);
     if (side !== "trash" && (!n || n.kind === "folder")) {

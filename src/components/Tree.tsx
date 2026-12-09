@@ -112,16 +112,20 @@ type Props = {
   /** Notatki ukryte przed AI (oznaczane kłódką). */
   noai?: Set<string>;
   onOpen: (notePath: string) => void;
-  /** Prawy przycisk (albo klawisz Menu) na węźle; `null` to puste miejsce drzewa. */
-  onMenu?: (node: TreeNode | null, x: number, y: number) => void;
+  /**
+   * Prawy przycisk (albo klawisz Menu) na węźle; `null` to puste miejsce drzewa. `group` podane, gdy kliknięty
+   * węzeł należy do zaznaczenia kilku węzłów (Ctrl / Shift + klik): wszystkie zaznaczone, w kolejności drzewa.
+   */
+  onMenu?: (node: TreeNode | null, x: number, y: number, group?: TreeNode[]) => void;
   /** Sortowanie Folderów (ścieżka → sposób; `""` to korzeń). Bez niego drzewo zostaje w Kolejności. */
   sort?: SortMap;
   onSort?: (folder: string, mode: SortMode) => void;
   /**
-   * Przeciągnięcie węzła do Folderu `folder` (`""` to główny poziom). `before` podane: miejsce w Kolejności
-   * (przed tą ścieżką, `null` na końcu); bez niego tylko przeniesienie. Bez `onMove` drzewo nie pozwala przeciągać.
+   * Przeciągnięcie węzłów (jednego albo kilku zaznaczonych, w kolejności drzewa) do Folderu `folder` (`""` to główny
+   * poziom). `before` podane: miejsce w Kolejności (przed tą ścieżką, `null` na końcu); bez niego tylko przeniesienie.
+   * Bez `onMove` drzewo nie pozwala przeciągać ani zaznaczać kilku węzłów.
    */
-  onMove?: (node: TreeNode, folder: string, before?: string | null) => void;
+  onMove?: (nodes: TreeNode[], folder: string, before?: string | null) => void;
   /** Wiersz zaznaczony w drzewie (kliknięty albo wybrany klawiaturą); `null`, gdy zaznaczenie to otwarta Notatka. */
   onFocusChange?: (path: string | null) => void;
   /** Pokaż i zaznacz ten węzeł (np. świeżo utworzony Folder); `key` pozwala powtórzyć prośbę o tę samą ścieżkę. */
@@ -138,6 +142,14 @@ function inside(node: TreeNode, folder: string): boolean {
   return node.kind === "folder" && (folder === node.path || folder.startsWith(node.path + "/"));
 }
 
+/** „1 Notatka”, „3 Notatki”, „5 Notatek” (albo elementy, gdy są wśród nich Foldery). */
+export function countLabel(nodes: TreeNode[]): string {
+  const n = nodes.length;
+  const few = n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14);
+  if (nodes.every((x) => x.kind === "note")) return `${n} ${n === 1 ? "Notatka" : few ? "Notatki" : "Notatek"}`;
+  return `${n} ${n === 1 ? "element" : few ? "elementy" : "elementów"}`;
+}
+
 /** Ile pikseli trzeba przesunąć wciśniętą myszą, zanim kliknięcie stanie się przeciąganiem. */
 const DRAG_PX = 5;
 /** Po tylu ms trzymania nad zwiniętym Folderem rozwijamy go. */
@@ -151,11 +163,15 @@ const SCROLL_MAX = 18;
 
 /** Miejsce upuszczenia: do Folderu albo przed / za wierszem `row` (zmiana Kolejności). */
 type Target = { folder: string; before?: string | null; row: string | null; edge: "into" | "top" | "bottom" };
-type Drag = { node: TreeNode; x: number; y: number; target: Target | null };
+type Drag = { nodes: TreeNode[]; x: number; y: number; target: Target | null };
 
 export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMove, onFocusChange, reveal }: Props) {
   const [drag, setDrag] = useState<Drag | null>(null);
   const justDragged = useRef(false);
+  /** Węzły zaznaczone Ctrl / Shift + klik (do przeniesienia razem). */
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  /** Początek zakresu dla Shift + klik. */
+  const anchor = useRef<string | null>(null);
   const [sortMenu, setSortMenu] = useState<{ folder: string; x: number; y: number } | null>(null);
   const modeOf = (folder: string): SortMode => sort?.[folder] ?? "order";
   const openSortMenu = (folder: string, el: HTMLElement) => {
@@ -223,6 +239,29 @@ export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMo
     walk(nodes);
     return m;
   }, [nodes]);
+  /** Wszystkie węzły po ścieżce, z kolejnością wyświetlania (także te w zwiniętych Folderach). */
+  const byPath = useMemo(() => {
+    const m = new Map<string, { node: TreeNode; i: number }>();
+    const walk = (list: TreeNode[]) =>
+      list.forEach((n) => {
+        m.set(n.path, { node: n, i: m.size });
+        walk(n.children);
+      });
+    walk(sort ? sortTree(nodes, sort) : nodes);
+    return m;
+  }, [nodes, sort]);
+  // Po odświeżeniu drzewa (np. po przeniesieniu) zostają zaznaczone tylko węzły, które nadal istnieją.
+  useEffect(() => {
+    setPicked((prev) => ([...prev].every((p) => byPath.has(p)) ? prev : new Set([...prev].filter((p) => byPath.has(p)))));
+  }, [byPath]);
+  /** Zaznaczone węzły w kolejności drzewa, bez tych leżących w zaznaczonym Folderze (przeniosą się z nim). */
+  const pickedNodes = (): TreeNode[] => {
+    const list = [...picked].flatMap((p) => (byPath.has(p) ? [byPath.get(p)!] : [])).sort((a, b) => a.i - b.i);
+    const folders = list.filter((x) => x.node.kind === "folder").map((x) => x.node.path);
+    return list.map((x) => x.node).filter((n) => !folders.some((f) => n.path.startsWith(f + "/")));
+  };
+  /** Węzły, których dotyczy działanie na `n`: całe zaznaczenie, gdy `n` do niego należy, inaczej sam `n`. */
+  const groupOf = (n: TreeNode): TreeNode[] => (picked.size > 1 && picked.has(n.path) ? pickedNodes() : [n]);
 
   // Notatka otwarta z wyszukiwania, grafu albo Linku: rozwijamy drogę do niej i przewijamy.
   useEffect(() => {
@@ -291,6 +330,32 @@ export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMo
 
   const isActive = (n: TreeNode) => selected !== null && (selected === n.path || selected === n.folder_note);
 
+  /** Ścieżka wiersza otwartej Notatki (Notatka albo Folder z jej Notatką folderu). */
+  const activePath = () => rows.find((r) => isActive(r.node))?.node.path ?? null;
+
+  /** Ctrl + klik: dodaje węzeł do zaznaczenia albo go z niego zdejmuje (za pierwszym razem dołącza też bieżący wiersz). */
+  const togglePick = (path: string) => {
+    const cur = focus ?? activePath();
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (next.size === 0 && cur && cur !== path) next.add(cur);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+    anchor.current = path;
+  };
+
+  /** Shift + klik: zaznacza widoczne wiersze od początku zakresu do `path`. */
+  const pickRange = (path: string) => {
+    const from = anchor.current ?? focus ?? activePath() ?? path;
+    const b = rows.findIndex((r) => r.node.path === path);
+    let a = rows.findIndex((r) => r.node.path === from);
+    if (a < 0) a = b;
+    const [lo, hi] = a <= b ? [a, b] : [b, a];
+    setPicked(new Set(rows.slice(lo, hi + 1).map((r) => r.node.path)));
+  };
+
   // Sąsiedzi w wyświetlanej kolejności: następny węzeł w tym samym Folderze i pierwszy w Folderze.
   const { nextOf, firstOf } = useMemo(() => {
     const nextOf = new Map<string, string | null>();
@@ -309,23 +374,26 @@ export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMo
   /** Kolejność da się zmieniać tylko tam, gdzie Folder jest w Kolejności i nic nie jest odfiltrowane. */
   const reorderable = (folder: string) => !filtering && modeOf(folder) === "order";
 
-  /** Miejsce upuszczenia `node` pod kursorem albo `null`, gdy tam nie można. */
-  const targetAt = (node: TreeNode, x: number, y: number): Target | null => {
+  /** Miejsce upuszczenia węzłów `group` pod kursorem albo `null`, gdy tam nie można. */
+  const targetAt = (group: TreeNode[], x: number, y: number): Target | null => {
     const el = document.elementFromPoint(x, y);
     if (!el || !listRef.current?.contains(el)) return null;
+    const node = group[0];
     const from = parentOf(node.path);
+    // Wszystkie przeciągane leżą w jednym Folderze (wtedy „do tego samego Folderu” nic nie zmienia).
+    const same = group.every((n) => parentOf(n.path) === from);
     const into = (folder: string): Target | null =>
-      folder !== from && !inside(node, folder) ? { folder, row: null, edge: "into" } : null;
+      !(same && folder === from) && !group.some((n) => inside(n, folder)) ? { folder, row: null, edge: "into" } : null;
     const at = (folder: string, before: string | null, row: string, edge: "top" | "bottom"): Target | null => {
-      if (inside(node, folder) || before === node.path) return null;
+      if (group.some((n) => inside(n, folder) || before === n.path)) return null;
       // Już tu stoi: nic do zmiany.
-      if (folder === from && (nextOf.get(node.path) ?? null) === before) return null;
+      if (group.length === 1 && folder === from && (nextOf.get(node.path) ?? null) === before) return null;
       return { folder, before, row, edge };
     };
     const row = el.closest<HTMLElement>(".tree-row");
-    if (!row) return reorderable("") && from === "" ? at("", null, "", "bottom") : into("");
+    if (!row) return reorderable("") && same && from === "" ? at("", null, "", "bottom") : into("");
     const path = row.dataset.path ?? "";
-    if (path === node.path) return null;
+    if (group.some((n) => n.path === path)) return null;
     const b = row.getBoundingClientRect();
     const frac = (y - b.top) / b.height;
     const isFolder = row.dataset.kind === "folder";
@@ -353,6 +421,9 @@ export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMo
   // Przeciąganie na zdarzeniach myszy: działa tak samo w oknie aplikacji i w przeglądarce.
   const startDrag = (e: ReactMouseEvent, node: TreeNode) => {
     if (!onMove || e.button !== 0) return;
+    // Shift / Ctrl + klik zaznacza wiersze, nie tekst.
+    if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault();
+    const group = groupOf(node);
     const sx = e.clientX;
     const sy = e.clientY;
     let active = false;
@@ -366,7 +437,7 @@ export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMo
     };
     const update = () => {
       const { x, y } = pos;
-      const target = targetRef.current(node, x, y);
+      const target = targetRef.current(group, x, y);
       // Zwinięty Folder, na który celujemy „do środka”, rozwijamy po chwili, żeby dało się upuścić głębiej.
       const row = rowAt(x, y);
       const over = target?.edge === "into" && row?.dataset.kind === "folder" && row.dataset.open !== "1" ? row.dataset.path! : null;
@@ -374,7 +445,7 @@ export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMo
         clearHover();
         if (over) hover = { path: over, timer: window.setTimeout(() => toggle(over, true), EXPAND_MS) };
       }
-      setDrag({ node, x, y, target });
+      setDrag({ nodes: group, x, y, target });
     };
     // Kursor przy górnej albo dolnej krawędzi listy (lub poza nią): lista sama się przewija, im bliżej brzegu, tym szybciej.
     const tick = () => {
@@ -427,8 +498,10 @@ export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMo
       // Kliknięcie, które przyjdzie zaraz po puszczeniu przycisku, nie otwiera Notatki.
       justDragged.current = true;
       window.setTimeout(() => (justDragged.current = false), 0);
-      const t = ev ? targetRef.current(node, ev.clientX, ev.clientY) : null;
-      if (t) onMove(node, t.folder, t.before);
+      const t = ev ? targetRef.current(group, ev.clientX, ev.clientY) : null;
+      if (!t) return;
+      onMove(group, t.folder, t.before);
+      setPicked(new Set());
     };
     const up = (ev: MouseEvent) => end(ev);
     const key = (ev: globalThis.KeyboardEvent) => {
@@ -477,6 +550,10 @@ export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMo
       case "Enter":
         if (r) activate(r.node);
         break;
+      case "Escape":
+        if (!picked.size) return;
+        setPicked(new Set());
+        break;
       case "Home":
         go(0);
         break;
@@ -485,7 +562,10 @@ export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMo
         if (e.key === "F10" && !e.shiftKey) return;
         const el = r && listRef.current?.querySelector(`[data-path="${CSS.escape(r.node.path)}"]`);
         const b = el?.getBoundingClientRect();
-        if (r && b) onMenu?.(r.node, b.left + 24, b.bottom);
+        if (r && b) {
+          const group = groupOf(r.node);
+          onMenu?.(r.node, b.left + 24, b.bottom, group.length > 1 ? group : undefined);
+        }
         break;
       }
       case "End":
@@ -510,7 +590,8 @@ export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMo
         isFolder ? "folder" : "leaf",
         isActive(n) ? "active" : "",
         focus === n.path ? "focused" : "",
-        drag?.node.path === n.path ? "drag-source" : "",
+        picked.has(n.path) ? "picked" : "",
+        drag?.nodes.some((d) => d.path === n.path) ? "drag-source" : "",
         isFolder && drag?.target?.edge === "into" && drag.target.folder === n.path ? "drop-target" : "",
         drag?.target?.row === n.path ? `drop-${drag.target.edge}` : "",
       ].join(" ");
@@ -523,8 +604,20 @@ export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMo
             data-open={isOpen ? "1" : undefined}
             title={n.title}
             onMouseDown={(e) => startDrag(e, n)}
-            onClick={() => {
+            onClick={(e) => {
               if (justDragged.current) return;
+              if (onMove && (e.ctrlKey || e.metaKey)) {
+                togglePick(n.path);
+                setFocus(n.path);
+                return;
+              }
+              if (onMove && e.shiftKey) {
+                pickRange(n.path);
+                setFocus(n.path);
+                return;
+              }
+              if (picked.size) setPicked(new Set());
+              anchor.current = n.path;
               setFocus(n.path);
               activate(n);
             }}
@@ -532,8 +625,11 @@ export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMo
               if (!onMenu) return;
               e.preventDefault();
               e.stopPropagation();
+              const group = groupOf(n);
+              // Prawy klik poza zaznaczeniem zaczyna od nowa.
+              if (group.length === 1 && picked.size) setPicked(new Set());
               setFocus(n.path);
-              onMenu(n, e.clientX, e.clientY);
+              onMenu(n, e.clientX, e.clientY, group.length > 1 ? group : undefined);
             }}
           >
             {isFolder ? (
@@ -681,8 +777,8 @@ export function Tree({ nodes, selected, noai, onOpen, onMenu, sort, onSort, onMo
       </div>
       {drag && (
         <div className="tree-drag-ghost" style={{ left: drag.x + 14, top: drag.y + 10 }}>
-          {drag.node.kind === "folder" ? <FolderIcon size={14} /> : <FileIcon size={14} />}
-          <span>{drag.node.title}</span>
+          {drag.nodes.length === 1 && drag.nodes[0].kind === "folder" ? <FolderIcon size={14} /> : <FileIcon size={14} />}
+          <span>{drag.nodes.length === 1 ? drag.nodes[0].title : countLabel(drag.nodes)}</span>
           <span className="muted">
             {!drag.target
               ? "— tu nie można"
