@@ -22,6 +22,7 @@ import { useNoteScale } from "../lib/zoom";
 import { attachFiles, filesOf } from "../lib/attach";
 import { LAYOUTS, useEditorMode, useSplit } from "../lib/split";
 import { VisualEditor } from "./VisualEditor";
+import { CopyBadge, CopyCode, CopyPre } from "./CopyField";
 import { rehypeSourceLines, scrollPreviewTo } from "../lib/scrollSync";
 import { CheckIcon, LayoutIcon, LinkIcon, LockIcon, PencilIcon, SparkIcon, TrashIcon, UnlockIcon, XIcon } from "./Icons";
 
@@ -367,6 +368,8 @@ export function NoteView({ path, summary, startEditing, onError, onOpen, onTag, 
   };
 
   const components: ComponentProps<typeof Markdown>["components"] = {
+    code: CopyCode,
+    pre: CopyPre,
     img: ({ src, node: _node, ...rest }) => {
       const s = typeof src === "string" ? src : "";
       const url = s && !isExternal(s) ? vaultUrl(resolveRelative(note.path, s)) : s;
@@ -402,6 +405,31 @@ export function NoteView({ path, summary, startEditing, onError, onOpen, onTag, 
       }
       if (isExternal(h)) {
         const isFile = /^file:/i.test(h);
+        const mail = /^mailto:([^?]+)/i.exec(h);
+        if (mail) {
+          let address = mail[1];
+          try {
+            address = decodeURIComponent(address);
+          } catch {
+            // zostaje adres w postaci z odnośnika
+          }
+          return (
+            <span className="copy-wrap">
+              <a
+                {...rest}
+                href={h}
+                title={h}
+                onClick={(e) => {
+                  e.preventDefault();
+                  api.openLink(h).catch((err) => onError(String(err)));
+                }}
+              >
+                {children}
+              </a>
+              <CopyBadge text={address} />
+            </span>
+          );
+        }
         return (
           <a
             {...rest}
